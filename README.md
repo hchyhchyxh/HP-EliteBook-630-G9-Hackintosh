@@ -1,5 +1,7 @@
 # HP EliteBook 630 G9 日版 Hackintosh
 
+**简体中文** · [English](README.en.md) · [日本語](README.ja.md)
+
 适用于本项目实测的 HP EliteBook 630 G9 日版、Intel Core i5‑1235U、1920×1080 内屏。验证系统为 macOS Tahoe 26.7.3（25G342），引导为 OpenCore 1.0.8。CPU 保留 2 个 P 核、8 个 E 核和 12 个逻辑线程。
 
 ## 下载与启动
