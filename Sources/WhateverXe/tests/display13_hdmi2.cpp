@@ -56,14 +56,14 @@ int main() {
     assert(!port.hdmiClockLimit());
 
     Bus bus;
-    assert(configure(bus,true) && bus.reg==3 && bus.reads==1 && bus.writes==1);
-    assert(configure(bus,false) && !bus.reg && bus.reads==2 && bus.writes==2);
+    assert(configure(bus,true)==Result::Complete && bus.reg==3 && bus.reads==1 && bus.writes==1);
+    assert(configure(bus,false)==Result::Complete && !bus.reg && bus.reads==2 && bus.writes==2);
     bus.writeOK=false;
-    assert(!configure(bus,true) && bus.reads==2);
+    assert(configure(bus,true)==Result::Write && bus.reads==2);
     bus.writeOK=true;
     bus.accept=false;
-    assert(!configure(bus,true) && bus.reads==3);
+    assert(configure(bus,true)==Result::Mismatch && bus.reads==3);
     bus.accept=true;
     bus.readOK=false;
-    assert(!configure(bus,true) && bus.reads==4);
+    assert(configure(bus,true)==Result::Read && bus.reads==4);
 }

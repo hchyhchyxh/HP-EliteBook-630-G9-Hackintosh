@@ -269,6 +269,7 @@ private:
  bool display13HDMISinkNeedsClear {};
  void processDisplay13HDMI2(KernelPatcher &,size_t,mach_vm_address_t,size_t);
  static OSObject *display13HDMI2Port(void *,void *);
+ struct Display13SCDC;
  static void wrapDisplay13HDMI2Range(void *,uint64_t,uint64_t);
  static uint32_t lightUpDisplay13ComboHDMI(void *,void *,void *,const void *);
  static bool wrapBootModeCompare(void *,void *,void *,void *,const void *,void *);

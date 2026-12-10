@@ -13,8 +13,9 @@ determine fetch timing. The fixture checks linear and Y-tiled watermarks and
 rejects zero pipe totals. It does not execute the display detach sequence.
 
 `display13_hdmi2` covers CTA HDMI Forum capability bounds, Intel VBT TMDS
-clock limits, the 500 MHz experiment ceiling, and SCDC enable, clear and
-failed readback. Linux i915 v6.12 `intel_hdmi.c` and `intel_ddi.c` provide the
+clock limits, the 500 MHz experiment ceiling, and SCDC enable, clear,
+write failure, read failure and mismatched readback. Linux i915 v6.12
+`intel_hdmi.c` and `intel_ddi.c` provide the
 clock and scrambling reference. The fixture models DDC and cannot establish
 link training, PLL lock, the display's picture, or physical hotplug behavior.
 

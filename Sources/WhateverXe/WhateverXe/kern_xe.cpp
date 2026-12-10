@@ -7411,6 +7411,43 @@ OSObject *XE::display13HDMI2Port(void *rawFB,void *rawPath) {
         field<uint32_t *>(port,0x548)[0]==1 ? port : nullptr;
 }
 
+struct XE::Display13SCDC {
+    IOService *controller;
+    uint32_t pin;
+    uint32_t transport {},transaction {};
+    uint8_t received {};
+
+    bool transfer(uint8_t address,uint8_t &byte,bool read) {
+        static_assert(sizeof(IOI2CRequest)==0x7c && offsetof(IOI2CRequest,replyBuffer)==0x4c,
+                      "HDMI SCDC uses the donor GMBUS request layout");
+        // The donor uses a 32-bit FIFO load even for a short send.
+        uint32_t payload=0;
+        IOI2CRequest request {};
+        request.result=kIOReturnNotReady;
+        if (read) {
+            request.commFlags=kIOI2CUseSubAddressCommFlag;
+            request.replyTransactionType=kIOI2CSimpleTransactionType;
+            request.replyAddress=0xa8;
+            request.replySubAddress=address;
+            request.replyBytes=1;
+            request.replyBuffer=reinterpret_cast<vm_address_t>(&payload);
+        } else {
+            // Write the offset and its value in one unindexed I2C message.
+            payload=uint32_t(address) | (uint32_t(byte)<<8);
+            request.sendTransactionType=kIOI2CSimpleTransactionType;
+            request.sendAddress=0xa8;
+            request.sendBytes=2;
+            request.sendBuffer=reinterpret_cast<vm_address_t>(&payload);
+        }
+        transport=wrapDisplay13GMBus(controller,pin,0,&request);
+        transaction=request.result;
+        if (read) byte=received=uint8_t(payload);
+        return !transport && !transaction;
+    }
+    bool write(uint8_t address,uint8_t byte) {return transfer(address,byte,false);}
+    bool read(uint8_t address,uint8_t &byte) {return transfer(address,byte,true);}
+};
+
 void XE::wrapDisplay13HDMI2Range(void *fb,uint64_t minimum,uint64_t maximum) {
     using namespace Display13HDMI2;
     auto object=static_cast<OSObject *>(fb);
@@ -7419,10 +7456,15 @@ void XE::wrapDisplay13HDMI2Range(void *fb,uint64_t minimum,uint64_t maximum) {
     auto port=display13HDMI2Port(fb,path);
     auto limit=maximum;
     if (port && maximum==NativeLimit) {
+        using Display13FBMemory::field;
         uint8_t extension[128] {};
         if (!wrapAlderLakeNPortDDC(port,2,extension,false))
             limit=timingLimit(maximum,sinkLimit(extension),callbackXE->firmwarePorts.port[1].hdmiClockLimit());
-        uint64_t record[] {1,maximum,limit};
+        uint8_t version=0;
+        Display13SCDC bus {static_cast<IOService *>(display13FBPower.controller),field<uint32_t *>(port,0x548)[1]};
+        if (limit>maximum && (!bus.read(SinkVersion,version) || !version || version==0xff))
+            limit=maximum;
+        uint64_t record[] {2,maximum,limit,version,bus.transport,bus.transaction};
         IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMI2TimingRange",record,sizeof(record));
     }
     FunctionCast(wrapDisplay13HDMI2Range,callbackXE->orgDisplay13HDMI2Range)(fb,minimum,limit);
@@ -7446,41 +7488,17 @@ uint32_t XE::lightUpDisplay13ComboHDMI(void *controller,void *fb,void *path,cons
          (timing->dynamicRange!=kIODynamicRangeSDR && timing->dynamicRange!=kIODynamicRangeNotSupported)))
         return kIOReturnUnsupported;
 
-    struct SCDC {
-        IOService *controller;
-        uint32_t pin;
-        bool transfer(uint8_t address,uint8_t &byte,bool read) {
-            static_assert(sizeof(IOI2CRequest)==0x7c && offsetof(IOI2CRequest,replyBuffer)==0x4c,
-                          "HDMI SCDC uses the donor GMBUS request layout");
-            IOI2CRequest request {};
-            request.commFlags=kIOI2CUseSubAddressCommFlag;
-            request.result=kIOReturnNotReady;
-            if (read) {
-                request.replyTransactionType=kIOI2CSimpleTransactionType;
-                request.replyAddress=0xa8;
-                request.replySubAddress=address;
-                request.replyBytes=1;
-                request.replyBuffer=reinterpret_cast<vm_address_t>(&byte);
-            } else {
-                request.sendTransactionType=kIOI2CSimpleTransactionType;
-                request.sendAddress=0xa8;
-                request.sendSubAddress=address;
-                request.sendBytes=1;
-                request.sendBuffer=reinterpret_cast<vm_address_t>(&byte);
-            }
-            return !wrapDisplay13GMBus(controller,pin,0,&request) && !request.result;
-        }
-        bool write(uint8_t address,uint8_t byte) {return transfer(address,byte,false);}
-        bool read(uint8_t address,uint8_t &byte) {return transfer(address,byte,true);}
-    } bus {static_cast<IOService *>(controller),field<uint32_t *>(port,0x548)[1]};
+    Display13SCDC bus {static_cast<IOService *>(controller),field<uint32_t *>(port,0x548)[1]};
     if (high || self->display13HDMISinkNeedsClear) {
         self->display13HDMISinkNeedsClear=true;
-        const bool ready=configure(bus,high);
+        const auto result=configure(bus,high);
+        const bool ready=result==Result::Complete;
         if (ready) self->display13HDMISinkNeedsClear=high;
-        uint64_t record[] {1,timing->pixelClock,published,high,ready};
+        uint64_t record[] {2,timing->pixelClock,published,high,static_cast<unsigned>(result),
+                          bus.transport,bus.transaction,bus.received};
         IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMI2SCDC",record,sizeof(record));
         if (!ready && high) {
-            self->display13HDMISinkNeedsClear=!configure(bus,false);
+            self->display13HDMISinkNeedsClear=configure(bus,false)!=Result::Complete;
             return kIOReturnNotReady;
         }
     }

@@ -8,6 +8,7 @@ constexpr uint64_t NativeLimit = 300000000;
 constexpr uint64_t ScramblingThreshold = 340000000;
 constexpr uint64_t TrialLimit = 500000000;
 constexpr uint32_t SourceControl = (1U << 4) | 1U;
+constexpr uint8_t SinkVersion = 0x01;
 constexpr uint8_t SinkConfig = 0x20;
 constexpr uint8_t SinkHighRate = 3;
 
@@ -41,12 +42,15 @@ inline uint64_t timingLimit(uint64_t nativeLimit, uint64_t sink, uint64_t firmwa
     return link < TrialLimit ? link : TrialLimit;
 }
 
+enum class Result : unsigned { Complete, Write, Read, Mismatch };
+
 template <class Bus>
-bool configure(Bus &bus, bool high) {
+Result configure(Bus &bus, bool high) {
     const uint8_t value = high ? SinkHighRate : 0;
     uint8_t readback = 0xff;
-    return bus.write(SinkConfig,value) && bus.read(SinkConfig,readback) &&
-        (readback & SinkHighRate) == value;
+    if (!bus.write(SinkConfig,value)) return Result::Write;
+    if (!bus.read(SinkConfig,readback)) return Result::Read;
+    return (readback & SinkHighRate) == value ? Result::Complete : Result::Mismatch;
 }
 }
 
