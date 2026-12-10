@@ -106,9 +106,12 @@ struct Plan {
 };
 // Linear 32bpp RGB8888 or RGB2101010. The +1 block in blocks-per-line and method1, one-line
 // minimum, 10% DDB margin and strict allocation inequality are all required.
+// Plane source width and pipe horizontal total describe different domains.
+// A downscaled plane may be wider than the pipe's entire scanline. The
+// supplied pixel rate already includes the native downscale adjustment.
 inline Level linearLevel(uint32_t width,uint32_t htotal,uint64_t pixelHz,uint32_t latencyUs,uint32_t allocation) {
     Level l;
-    if(!latencyUs || !width || width>16384 || htotal<width || htotal>16384 ||
+    if(!latencyUs || !width || width>16384 || !htotal || htotal>16384 ||
        !pixelHz || pixelHz>2000000000ULL || latencyUs>65793 || !allocation || allocation>4096)return l;
     const auto bpl=ceilDiv(uint64_t(width)*4,512)+1;
     const auto lineTime=ceilDiv(uint64_t(htotal)*1000000,pixelHz);
@@ -164,7 +167,7 @@ inline bool cursorMatches(uint32_t control,uint32_t width,bool allowDisabled=fal
 }
 inline Level yTiledLevel(uint32_t width,uint32_t htotal,uint64_t pixelHz,uint32_t latencyUs,uint32_t allocation) {
     Level l;
-    if(!latencyUs || !width || width>16384 || htotal<width || htotal>16384 ||
+    if(!latencyUs || !width || width>16384 || !htotal || htotal>16384 ||
        !pixelHz || pixelHz>2000000000ULL || latencyUs>65793 || !allocation || allocation>4096)return l;
     const auto tileBlocks=ceilDiv(uint64_t(width)*4*4,512)+1;
     const auto bpl=tileBlocks*65536/4;

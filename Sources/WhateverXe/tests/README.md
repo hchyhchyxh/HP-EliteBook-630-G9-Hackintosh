@@ -6,6 +6,12 @@ firmware behavior or arbitrary kernel scheduling.
 The same contracts apply to WhateverXe, AppleIntelTGLCompat and their connection;
 separate source/bundle locations do not create a weaker quality boundary.
 
+`display13_wm` checks that a 2560-pixel source can be downscaled into a
+2080-clock pipe scanline. As in Linux i915's `skl_watermark.c`, the source
+width determines bytes per line while the pipe total and adjusted pixel rate
+determine fetch timing. The fixture checks linear and Y-tiled watermarks and
+rejects zero pipe totals. It does not execute the display detach sequence.
+
 Run `python3 tests/xe_data_access.py <expanded-graphics-pkg>` against a
 standard Graphics package expanded with `pkgutil --expand-full`. This follows
 the mandatory local dependencies of each OS's actual VA driver and exercises

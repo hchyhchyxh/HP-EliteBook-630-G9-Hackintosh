@@ -469,7 +469,17 @@ int main() {
     assert(!linearLevel(1920,2200,148500000,5000,4096).enable);
     assert(linearLevel(64,100,10000000,3,100).blocks==3); // Both byte counts below one block select method2.
     assert(!linearLevel(0,2200,148500000,3,2008).enable);
-    assert(!linearLevel(1920,1900,148500000,3,2008).enable);
+    assert(!linearLevel(1920,0,148500000,3,2008).enable);
+    assert(!yTiledLevel(1920,0,148500000,3,2008).enable);
+    // HDMI retirement can leave a 2560-wide source on a 2080-clock panel
+    // scanline. The native-adjusted 178.25 MHz rate and both dimensions are
+    // valid. Use the actual source bytes and actual pipe line duration.
+    const auto downscaledLinear=linearLevel(2560,2080,178250000,3,641);
+    const auto downscaledTiled=yTiledLevel(2560,2080,178250000,3,641);
+    assert(downscaledLinear.enable && downscaledLinear.blocks==21 &&
+           downscaledLinear.lines==1 && downscaledLinear.minimum==25);
+    assert(downscaledTiled.enable && downscaledTiled.blocks==82 &&
+           downscaledTiled.lines==4 && downscaledTiled.minimum==163);
     assert(!linearLevel(1920,2200,0,3,2008).enable);
     // All supported arithmetic remains bounded even at maximum PCODE block time.
     assert(!linearLevel(16384,16384,2000000000ULL,65793,4096).enable);
