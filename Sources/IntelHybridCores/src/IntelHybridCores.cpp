@@ -384,6 +384,7 @@ SYSCTL_PROC(_debug, OID_AUTO, hc_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYB
 // Read the current power policy and counter values without changing any MSR.
 static constexpr uint32_t kHwpMsrs[] {
 	0x770, 0x771, 0x774, 0x772, 0x199, 0x198, 0x64f, 0x19c, 0x1ad, 0xe8, 0xe7,
+	0x1fc, 0x777, 0x1a2, 0x606, 0x611,
 };
 struct HwpSnapshot {
 	struct Cpu {
@@ -391,7 +392,7 @@ struct HwpSnapshot {
 		uint16_t valid;
 		uint64_t msr[arrsize(kHwpMsrs)];
 	} cpu[64];
-	char report[128 + 64 * 224];
+	char report[192 + 64 * (8 + arrsize(kHwpMsrs) * 17)];
 };
 
 static void sampleHwp(void *context) {
@@ -416,7 +417,8 @@ static int hwpSysctl SYSCTL_HANDLER_ARGS {
 	char *report = snapshot->report;
 	const size_t capacity = sizeof(snapshot->report);
 	strlcpy(report,
-		"cpu type pm_enable hwp_cap hwp_request hwp_package perf_ctl perf_status limits thermal turbo aperf mperf\n",
+		"cpu type pm_enable hwp_cap hwp_request hwp_package perf_ctl perf_status limits thermal turbo aperf mperf "
+		"power_ctl hwp_status temp_target rapl_unit package_energy\n",
 		capacity);
 	for (size_t i = 0; i < arrsize(snapshot->cpu); i++) {
 		const auto &cpu = snapshot->cpu[i];
@@ -445,10 +447,12 @@ SYSCTL_PROC(_debug, OID_AUTO, hc_hwp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCK
 static constexpr uint32_t kHwpRequest = 0x774;
 static constexpr uint64_t kPackageControl = 1ULL << 42;
 static constexpr uint64_t kMaxAndDesired = 0xFFFF00;
+static constexpr uint64_t kEnergyPreference = 0xFF000000;
+enum class HwpTrial : int { Idle, StockRequest, PerformancePreference };
 static int (*gWriteMsr)(uint32_t, uint64_t) = nullptr;
 static thread_call_t gHwpTrialCall = nullptr;
 static uint64_t gHwpTrialEnd;
-static bool gHwpTrialRunning;
+static int gHwpTrialMode;
 static uint64_t gTrialOriginal[64] {}, gTrialAdjusted[64] {};
 
 static bool readHwpMsr(uint32_t msr, uint64_t &value) {
@@ -476,7 +480,10 @@ static void hwpTrialCpu(void *context) {
 	if (!readHwpMsr(0x770, enabled) || !(enabled & 1) ||
 	    !readHwpMsr(0x771, capabilities) || (capabilities & 0xFF) != 56 ||
 	    !readHwpMsr(0x1AD, ratios) || (ratios & 0xFF) != 44) return;
-	const uint64_t adjusted = (current & ~(kMaxAndDesired | kPackageControl)) | 0x383800;
+	uint64_t clear = kMaxAndDesired | kPackageControl;
+	if (__atomic_load_n(&gHwpTrialMode, __ATOMIC_RELAXED) == static_cast<int>(HwpTrial::PerformancePreference))
+		clear |= kEnergyPreference;
+	const uint64_t adjusted = (current & ~clear) | 0x383800;
 	if (gWriteMsr(kHwpRequest, adjusted) == 0) {
 		gTrialOriginal[number] = current;
 		gTrialAdjusted[number] = adjusted;
@@ -487,26 +494,30 @@ static void hwpTrialTick(thread_call_param_t, thread_call_param_t) {
 	const bool restore = mach_absolute_time() >= gHwpTrialEnd;
 	gRendezvous(hwpTrialCpu, restore ? &gHwpTrialEnd : nullptr);
 	if (restore) {
-		__atomic_store_n(&gHwpTrialRunning, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&gHwpTrialMode, static_cast<int>(HwpTrial::Idle), __ATOMIC_RELEASE);
 		return;
 	}
 	uint64_t next;
-	clock_interval_to_deadline(10, kMillisecondScale, &next);
+	// Waking both P-cores too frequently can reduce the available single-core turbo ratio.
+	clock_interval_to_deadline(80, kMillisecondScale, &next);
 	thread_call_enter_delayed(gHwpTrialCall, next);
 }
 
 static int hwpTrialSysctl SYSCTL_HANDLER_ARGS {
-	int value = __atomic_load_n(&gHwpTrialRunning, __ATOMIC_ACQUIRE);
+	int value = __atomic_load_n(&gHwpTrialMode, __ATOMIC_ACQUIRE);
 	const int error = sysctl_handle_int(oidp, &value, 0, req);
 	if (error || !req->newptr) return error;
-	if (value != 1) return EINVAL;
-	if (__atomic_exchange_n(&gHwpTrialRunning, true, __ATOMIC_ACQ_REL)) return EBUSY;
+	if (value != static_cast<int>(HwpTrial::StockRequest) &&
+	    value != static_cast<int>(HwpTrial::PerformancePreference)) return EINVAL;
+	int idle = static_cast<int>(HwpTrial::Idle);
+	if (!__atomic_compare_exchange_n(&gHwpTrialMode, &idle, value, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+		return EBUSY;
 	clock_interval_to_deadline(8, kSecondScale, &gHwpTrialEnd);
 	thread_call_enter(gHwpTrialCall);
 	return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, hc_hwp_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
-            hwpTrialSysctl, "I", "Run an eight-second stock turbo request comparison");
+            hwpTrialSysctl, "I", "Eight-second turbo test: 1 stock energy preference, 2 performance preference");
 
 static int smtSysctl SYSCTL_HANDLER_ARGS {
 	int v = gSmtOn; const int e = sysctl_handle_int(oidp, &v, 0, req);
