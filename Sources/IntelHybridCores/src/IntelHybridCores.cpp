@@ -50,6 +50,7 @@
 #include <Headers/kern_api.hpp>
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/IONotifier.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -82,6 +83,8 @@ static mach_vm_address_t gChOrg = 0, gCtOrg = 0, gAvOrg = 0;
 static int (*gQos)(void *thread, int flavor) = nullptr;
 static void **gProcArray = nullptr;
 static int (*gCpuNumber)() = nullptr;
+static void (*gRendezvous)(void (*)(void *), void *) = nullptr;
+static int (*gReadMsr)(uint32_t, uint32_t *, uint32_t *) = nullptr;
 static volatile int gMode = 2;
 static uint64_t gPMask = 0, gEMask = 0;
 static uint32_t gState = 0;     // 1 ok, 2 symbols, 3 kernel layout differs, 4 not hybrid / CPU types, 5 route, 6 E not primary
@@ -377,6 +380,67 @@ static int perfSysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, hc_perf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, perfSysctl, "I", "");
 static int logSysctl SYSCTL_HANDLER_ARGS { return sysctl_handle_string(oidp, gLog, 0, req); }
 SYSCTL_PROC(_debug, OID_AUTO, hc_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, logSysctl, "A", "");
+
+// Read the current power policy and counter values without changing any MSR.
+static constexpr uint32_t kHwpMsrs[] {
+	0x770, 0x771, 0x774, 0x772, 0x199, 0x198, 0x64f, 0x19c, 0x1ad, 0xe8, 0xe7,
+};
+struct HwpSnapshot {
+	struct Cpu {
+		bool sampled;
+		uint16_t valid;
+		uint64_t msr[arrsize(kHwpMsrs)];
+	} cpu[64];
+	char report[128 + 64 * 224];
+};
+
+static void sampleHwp(void *context) {
+	const int number = gCpuNumber();
+	if (number < 0 || number >= 64) return;
+	auto &cpu = static_cast<HwpSnapshot *>(context)->cpu[number];
+	cpu.sampled = true;
+	for (size_t i = 0; i < arrsize(kHwpMsrs); i++) {
+		uint32_t low = 0, high = 0;
+		if (gReadMsr(kHwpMsrs[i], &low, &high) == 0) {
+			cpu.msr[i] = (uint64_t(high) << 32) | low;
+			cpu.valid |= 1U << i;
+		}
+	}
+}
+
+static int hwpSysctl SYSCTL_HANDLER_ARGS {
+	if (req->newptr) return EPERM;
+	auto *snapshot = static_cast<HwpSnapshot *>(IOMallocZero(sizeof(HwpSnapshot)));
+	if (!snapshot) return ENOMEM;
+	gRendezvous(sampleHwp, snapshot);
+	char *report = snapshot->report;
+	const size_t capacity = sizeof(snapshot->report);
+	strlcpy(report,
+		"cpu type pm_enable hwp_cap hwp_request hwp_package perf_ctl perf_status limits thermal turbo aperf mperf\n",
+		capacity);
+	for (size_t i = 0; i < arrsize(snapshot->cpu); i++) {
+		const auto &cpu = snapshot->cpu[i];
+		if (!cpu.sampled) continue;
+		const char type = gCoreType[i] == 0x40 ? 'P' : gCoreType[i] == 0x20 ? 'E' : '?';
+		char field[24];
+		snprintf(field, sizeof(field), "%zu %c", i, type);
+		strlcat(report, field, capacity);
+		for (size_t j = 0; j < arrsize(cpu.msr); j++) {
+			if (cpu.valid & (1U << j)) {
+				snprintf(field, sizeof(field), " %016llx", cpu.msr[j]);
+				strlcat(report, field, capacity);
+			} else {
+				strlcat(report, " -", capacity);
+			}
+		}
+		strlcat(report, "\n", capacity);
+	}
+	const int error = SYSCTL_OUT(req, report, strlen(report) + 1);
+	IOFree(snapshot, sizeof(HwpSnapshot));
+	return error;
+}
+SYSCTL_PROC(_debug, OID_AUTO, hc_hwp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, hwpSysctl, "A", "Read-only Intel power telemetry");
+
 static int smtSysctl SYSCTL_HANDLER_ARGS {
 	int v = gSmtOn; const int e = sysctl_handle_int(oidp, &v, 0, req);
 	if (!e && req->newptr) { gSmtOn = v ? 1 : 0; hcLog("smt %s", gSmtOn ? "on" : "off"); }
@@ -796,9 +860,9 @@ static void hcInstall(KernelPatcher &patcher) {
 	gQos = reinterpret_cast<int (*)(void *, int)>(patcher.solveSymbol(K, "_proc_get_effective_thread_policy")); patcher.clearError();
 	gProcArray = reinterpret_cast<void **>(patcher.solveSymbol(K, "_processor_array")); patcher.clearError();
 	gCpuNumber = reinterpret_cast<int (*)()>(patcher.solveSymbol(K, "_cpu_number")); patcher.clearError();
-	auto rdv = reinterpret_cast<void (*)(void (*)(void *), void *)>(patcher.solveSymbol(K, "_mp_rendezvous_no_intrs")); patcher.clearError();
-	if (!fn || !gQos || !gProcArray || !gCpuNumber || !rdv) { gState = 2; hcLog("kernel symbols not found"); return; }
-	rdv(hcProbe, nullptr);
+	gRendezvous = reinterpret_cast<void (*)(void (*)(void *), void *)>(patcher.solveSymbol(K, "_mp_rendezvous_no_intrs")); patcher.clearError();
+	if (!fn || !gQos || !gProcArray || !gCpuNumber || !gRendezvous) { gState = 2; hcLog("kernel symbols not found"); return; }
+	gRendezvous(hcProbe, nullptr);
 	for (uint32_t i = 0; i < 64; i++) {
 		if (!gProcArray[i]) continue;
 		if (fld<uint32_t>(gProcArray[i], kCpuIdOff) != i) { gState = 3; hcLog("processor_array[%u].cpu_id differs: kernel layout unknown", i); return; }
@@ -807,6 +871,12 @@ static void hcInstall(KernelPatcher &patcher) {
 	}
 	if (!gPMask || !gEMask) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx, need both", gPMask, gEMask); return; }
 	hcLog("CPUs: P 0x%llx E 0x%llx", gPMask, gEMask);
+	if (checkKernelArgument("-hchwpdiag")) {
+		gReadMsr = reinterpret_cast<int (*)(uint32_t, uint32_t *, uint32_t *)>(patcher.solveSymbol(K, "_rdmsr_carefully"));
+		patcher.clearError();
+		if (gReadMsr) sysctl_register_oid(&sysctl__debug_hc_hwp);
+		else hcLog("HWP diagnostics: safe MSR reader unavailable");
+	}
 	schedInstall(patcher, fn);
 	perfInstall(patcher);
 	labelInstall();
