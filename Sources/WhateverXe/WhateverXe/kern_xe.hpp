@@ -265,6 +265,12 @@ private:
  bool prepareDisplay13BootScanout(IOPCIDevice *);
  mach_vm_address_t orgBootModeCompare {}, bootModeCaller {}, orgBootResourceInit {};
  mach_vm_address_t display13HDMIModeCaller {};
+ mach_vm_address_t orgDisplay13HDMI2Range {};
+ bool display13HDMISinkNeedsClear {};
+ void processDisplay13HDMI2(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+ static OSObject *display13HDMI2Port(void *,void *);
+ static void wrapDisplay13HDMI2Range(void *,uint64_t,uint64_t);
+ static uint32_t lightUpDisplay13ComboHDMI(void *,void *,void *,const void *);
  static bool wrapBootModeCompare(void *,void *,void *,void *,const void *,void *);
  static void applyDisplay13HDMIModeTiming(void *,void *,uintptr_t);
  static bool prepareDisplay13RGBMode(void *,void *,void *,uint32_t *,const void *,bool retained);

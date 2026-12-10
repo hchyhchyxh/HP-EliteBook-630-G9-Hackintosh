@@ -16,6 +16,11 @@ enum class Status : uint32_t { Missing, Valid, Header, Checksum, Blocks, Version
 struct Port {
     uint32_t type {},dvo {},ddc {},aux {},flags {},capabilities {};
     uint32_t hdmiPreset {UINT32_MAX}; // BDB child byte7, table index; absent firmware uses default.
+    uint32_t hdmiRateCode {}; // BDB child byte 7 upper bits, from BDB version 204.
+    uint64_t hdmiClockLimit() const {
+        constexpr uint32_t mhz[] {600,297,165,594,340,300};
+        return hdmiRateCode < sizeof(mhz)/sizeof(mhz[0]) ? uint64_t(mhz[hdmiRateCode])*1000000 : 0;
+    }
     // flags preserves byte23 (lane reversal, LSPCON, HPD polarity, lane count).
     // capabilities preserves byte33 (USB-C/TBT capabilities, NOT current mode).
     bool dp() const {return type&4;}
@@ -288,6 +293,7 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
         }
         records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);
         auto &q=r.port[d];q.type=type;q.dvo=c[16];q.ddc=c[19];q.aux=c[25];q.flags=c[23];q.capabilities=c[33];q.hdmiPreset=c[7]&31;
+        q.hdmiRateCode=c[7]>>5;
         r.present|=1U<<d;
         if(!q.fixedTMDS())r.ambiguous|=1U<<d;
     }

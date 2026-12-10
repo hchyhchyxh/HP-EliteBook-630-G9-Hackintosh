@@ -15,6 +15,7 @@
 #include "kern_dsi_native_backing.hpp"
 #include "kern_dsi_native_mode.hpp"
 #include "kern_xe.hpp"
+#include <IOKit/i2c/IOI2CInterface.h>
 #include "kern_framebuffer_donor.hpp"
 #include "kern_xelp_os.hpp"
 #include "kern_xelp_call_target.hpp"
@@ -46,6 +47,7 @@
 #include "kern_alderlake_n_gpu.hpp"
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_handoff.hpp"
+#include "kern_display13_hdmi2.hpp"
 #include "kern_tgl_edp_handoff.hpp"
 
 namespace {
@@ -5738,6 +5740,7 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
     }
     if(adlnOutputWiring.panel)processDisplay13Panel(patcher,index,address,size);
     display13FBTCHooksReady=processDisplay13FramebufferTC(patcher,index,address,size);
+    processDisplay13HDMI2(patcher,index,address,size);
     processDisplay13Training(patcher,index,address,size);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCHooksReady",display13FBTCHooksReady);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBOutputHooksReady",display13FBOutputHooksReady);
@@ -7276,7 +7279,7 @@ uint32_t XE::wrapDisplay13TCLightUp(void *controller,void *rawFB,void *rawPath,c
     if(!c.lock || !path || path->getMetaClass()->getClassSize()<0x3730)return kIOReturnNotReady;
     auto port=Display13FBMemory::field<OSObject *>(path,0x3648);
     if(port && port->getMetaClass()->getClassSize()>=0x580 && Display13FBMemory::field<uint32_t>(port,0x120)<3)
-        return FunctionCast(wrapDisplay13TCLightUp,self->orgDisplay13TCLightUp)(controller,rawFB,rawPath,timing);
+        return lightUpDisplay13ComboHDMI(controller,rawFB,rawPath,timing);
     struct IO {
         XE *self;void *controller;IOService *fb;OSObject *path,*object;const void *timing;
         unsigned ddi {UINT32_MAX},pipeIndex {UINT32_MAX};
@@ -7370,6 +7373,134 @@ void XE::applyDisplay13HDMIModeTiming(void *fb,void *rawTiming,uintptr_t caller)
     IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIRGB8TimingLast",record,sizeof(record));
 }
 
+void XE::processDisplay13HDMI2(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    if (!checkKernelArgument("-wex-hdmi-120") || !checkKernelArgument("-wex-hdmi8-pipe") ||
+        !display13HDMIModeCaller || !bootModeCaller ||
+        !display13FBTCHooksReady || !orgDisplay13GMBus || !orgAlderLakeNPortDDC ||
+        !(adlnOutputWiring.hdmi & 2) || !firmwarePorts.port[1].fixedTMDS()) return;
+
+    const char *symbol = "__ZN21AppleIntelFramebuffer17updateTimingRangeEyy";
+    const uint8_t entry[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x50,0x48,0x89,0xfb};
+    const uint8_t rangeCall[] {0xe8,0x0b,0x0a,0,0};
+    const uint8_t pathControlWrite[] {0x41,0x8b,0x96,0x2c,0x01,0,0,0x48,0x8b,0x07,0xff,0x90,0x30,0x01,0,0};
+    const auto target = patcher.solveSymbol(index,symbol,address,size);
+    patcher.clearError();
+    if (size <= 0x49052+sizeof(pathControlWrite) || target != address+0x2ebf4 ||
+        memcmp(reinterpret_cast<const void *>(target),entry,sizeof(entry)) ||
+        memcmp(reinterpret_cast<const void *>(address+0x2e1e4),rangeCall,sizeof(rangeCall)) ||
+        memcmp(reinterpret_cast<const void *>(address+0x49052),pathControlWrite,sizeof(pathControlWrite))) return;
+    KernelPatcher::RouteRequest route(symbol,wrapDisplay13HDMI2Range,orgDisplay13HDMI2Range);
+    const bool ready = patcher.routeMultipleShort(index,&route,1,address,size);
+    if (!ready) orgDisplay13HDMI2Range=0;
+    patcher.clearError();
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMI2Ready",ready);
+}
+
+OSObject *XE::display13HDMI2Port(void *rawFB,void *rawPath) {
+    using Display13FBMemory::field;
+    auto self=callbackXE;
+    auto fb=static_cast<OSObject *>(rawFB);
+    auto path=static_cast<OSObject *>(rawPath);
+    auto &c=display13FBPower;
+    if (!self->orgDisplay13HDMI2Range || !c.controller || !fb || !path ||
+        fb->getMetaClass()->getClassSize()<0x4b90 || path->getMetaClass()->getClassSize()<0x3730 ||
+        field<void *>(fb,0x1d0)!=c.controller || field<void *>(path,0x32b0)!=fb ||
+        Display13FBMemory::singlePath<void *>(fb)!=path) return nullptr;
+    auto port=field<OSObject *>(path,0x3648);
+    return display13HDMIPort(port) && field<uint32_t>(port,0x120)==1 &&
+        field<uint32_t *>(port,0x548)[0]==1 ? port : nullptr;
+}
+
+void XE::wrapDisplay13HDMI2Range(void *fb,uint64_t minimum,uint64_t maximum) {
+    using namespace Display13HDMI2;
+    auto object=static_cast<OSObject *>(fb);
+    auto path=object && object->getMetaClass()->getClassSize()>=0x4b90 ?
+        Display13FBMemory::singlePath<void *>(fb) : nullptr;
+    auto port=display13HDMI2Port(fb,path);
+    auto limit=maximum;
+    if (port && maximum==NativeLimit) {
+        uint8_t extension[128] {};
+        if (!wrapAlderLakeNPortDDC(port,2,extension,false))
+            limit=timingLimit(maximum,sinkLimit(extension),callbackXE->firmwarePorts.port[1].hdmiClockLimit());
+        uint64_t record[] {1,maximum,limit};
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMI2TimingRange",record,sizeof(record));
+    }
+    FunctionCast(wrapDisplay13HDMI2Range,callbackXE->orgDisplay13HDMI2Range)(fb,minimum,limit);
+}
+
+uint32_t XE::lightUpDisplay13ComboHDMI(void *controller,void *fb,void *path,const void *rawTiming) {
+    using namespace Display13HDMI2;
+    using Display13FBMemory::field;
+    auto self=callbackXE;
+    const auto native=FunctionCast(wrapDisplay13TCLightUp,self->orgDisplay13TCLightUp);
+    auto port=display13HDMI2Port(fb,path);
+    if (!port || !rawTiming || controller!=display13FBPower.controller)
+        return native(controller,fb,path,rawTiming);
+    const auto timing=static_cast<const IODetailedTimingInformationV2 *>(rawTiming);
+    const auto published=field<uint64_t>(fb,0x4398);
+    const bool high=timing->pixelClock>ScramblingThreshold;
+    auto &control=*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(path)+0x12c);
+    if (timing->pixelClock>NativeLimit &&
+        (published<=NativeLimit || timing->pixelClock>published ||
+         timing->pixelEncoding!=kIOPixelEncodingRGB444 || timing->bitsPerColorComponent!=kIOBitsPerColorComponent8 ||
+         (timing->dynamicRange!=kIODynamicRangeSDR && timing->dynamicRange!=kIODynamicRangeNotSupported)))
+        return kIOReturnUnsupported;
+
+    struct SCDC {
+        IOService *controller;
+        uint32_t pin;
+        bool transfer(uint8_t address,uint8_t &byte,bool read) {
+            static_assert(sizeof(IOI2CRequest)==0x7c && offsetof(IOI2CRequest,replyBuffer)==0x4c,
+                          "HDMI SCDC uses the donor GMBUS request layout");
+            IOI2CRequest request {};
+            request.commFlags=kIOI2CUseSubAddressCommFlag;
+            request.result=kIOReturnNotReady;
+            if (read) {
+                request.replyTransactionType=kIOI2CSimpleTransactionType;
+                request.replyAddress=0xa8;
+                request.replySubAddress=address;
+                request.replyBytes=1;
+                request.replyBuffer=reinterpret_cast<vm_address_t>(&byte);
+            } else {
+                request.sendTransactionType=kIOI2CSimpleTransactionType;
+                request.sendAddress=0xa8;
+                request.sendSubAddress=address;
+                request.sendBytes=1;
+                request.sendBuffer=reinterpret_cast<vm_address_t>(&byte);
+            }
+            return !wrapDisplay13GMBus(controller,pin,0,&request) && !request.result;
+        }
+        bool write(uint8_t address,uint8_t byte) {return transfer(address,byte,false);}
+        bool read(uint8_t address,uint8_t &byte) {return transfer(address,byte,true);}
+    } bus {static_cast<IOService *>(controller),field<uint32_t *>(port,0x548)[1]};
+    if (high || self->display13HDMISinkNeedsClear) {
+        self->display13HDMISinkNeedsClear=true;
+        const bool ready=configure(bus,high);
+        if (ready) self->display13HDMISinkNeedsClear=high;
+        uint64_t record[] {1,timing->pixelClock,published,high,ready};
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMI2SCDC",record,sizeof(record));
+        if (!ready && high) {
+            self->display13HDMISinkNeedsClear=!configure(bus,false);
+            return kIOReturnNotReady;
+        }
+    }
+    // The native pipe enable consumes this field before enabling the port.
+    control=(control & ~SourceControl) | (high ? SourceControl : 0);
+    const auto result=native(controller,fb,path,rawTiming);
+    if (result || !high) return result;
+    auto &c=display13FBPower;
+    const auto pipe=field<uint32_t>(path,0x3640);
+    uint32_t observed=UINT32_MAX;
+    IOLockLock(c.lock);
+    Display13FBBootIO power {c.map};
+    if (pipe<3 && c.bridge.outputHeld(power,1,pipe))
+        observed=power.read(0x60400+0x1000*pipe);
+    IOLockUnlock(c.lock);
+    uint64_t record[] {1,timing->pixelClock,pipe,control,observed};
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMI2Source",record,sizeof(record));
+    return observed!=UINT32_MAX && (observed & SourceControl)==SourceControl ? 0U : uint32_t(kIOReturnNotReady);
+}
+
 // hwSetMode copies the proposed MSA to the path cache on a partial modeset
 // without writing it to the transcoder. Both must describe the surviving SST
 // stream. The display lock is held. Only the retained phase accesses hardware.
@@ -7393,6 +7524,13 @@ bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,co
         uint32_t pipeMisc=0;
         if (!hdmiRGB8PipePlan(mode,ddi,pipeMisc)) return true;
         mode[12]=pipeMisc;
+        uint32_t formatMask=HDMITranscoderFormatMask;
+        if (callbackXE->orgDisplay13HDMI2Range && ddi==1) {
+            using namespace Display13HDMI2;
+            const auto clock=static_cast<const IODetailedTimingInformationV2 *>(timing)->pixelClock;
+            mode[1]=(mode[1] & ~SourceControl) | (clock>ScramblingThreshold ? SourceControl : 0);
+            formatMask|=SourceControl;
+        }
         if (!retained) return true;
 
         // A partial update leaves the live pipe format alone. Use a full
@@ -7401,7 +7539,7 @@ bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,co
         if (!c.bridge.outputHeld(power,ddi,pipe)) return false;
         Display13FBSSTIO io{c.map};
         const auto bank=pipe*0x1000;
-        return (io.read(0x60400+bank)&HDMITranscoderFormatMask)==(mode[1]&HDMITranscoderFormatMask) &&
+        return (io.read(0x60400+bank)&formatMask)==(mode[1]&formatMask) &&
             (io.read(0x70030+bank)&(RGBPipeEncodingMask|PipeDepthMask))==PipeRGB8;
     }
     auto port=display13SSTPort(rawPort);
