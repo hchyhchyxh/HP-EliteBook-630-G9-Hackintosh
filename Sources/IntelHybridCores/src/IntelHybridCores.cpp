@@ -444,7 +444,7 @@ static int hwpSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, hc_hwp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, hwpSysctl, "A", "Read-only Intel power telemetry");
 
-// Short, opt-in Alder Lake-P experiment. Leave the package request and all power limits alone.
+// Model-specific Alder Lake-P HWP correction. The package request and power limits stay intact.
 static constexpr uint32_t kHwpRequest = 0x774;
 static constexpr uint64_t kPackageControl = 1ULL << 42;
 static constexpr uint64_t kMaxAndDesired = 0xFFFF00;
@@ -455,12 +455,14 @@ static thread_call_t gHwpTrialCall = nullptr;
 static uint64_t gHwpTrialEnd;
 static int gHwpTrialMode;
 static bool gHwpNativeReady;
+static bool gHwpBoostConfigured;
+static bool gHwpBoostOnAC;
 static uint64_t gHwpNativeWrites;
 static const volatile int *gXcpmAssertions;
 extern "C" {
 __attribute__((visibility("hidden"))) mach_vm_address_t hcHwpNativeOriginal;
 }
-static uint64_t gTrialOriginal[64] {}, gTrialAdjusted[64] {};
+static uint64_t gHwpOriginal[64] {}, gHwpAdjusted[64] {};
 
 static bool readHwpMsr(uint32_t msr, uint64_t &value) {
 	uint32_t low = 0, high = 0;
@@ -476,9 +478,9 @@ static void hwpTrialCpu(void *context) {
 	uint64_t current = 0;
 	if (!readHwpMsr(kHwpRequest, current)) return;
 	if (restore) {
-		if (gTrialAdjusted[number] && current == gTrialAdjusted[number])
-			gWriteMsr(kHwpRequest, gTrialOriginal[number]);
-		gTrialAdjusted[number] = 0;
+		if (gHwpAdjusted[number] && current == gHwpAdjusted[number])
+			gWriteMsr(kHwpRequest, gHwpOriginal[number]);
+		gHwpAdjusted[number] = 0;
 		return;
 	}
 	// macOS is asking for the full stock turbo ratio. Other requests retain their policy.
@@ -489,22 +491,27 @@ static void hwpTrialCpu(void *context) {
 	    !readHwpMsr(0x1AD, ratios) || (ratios & 0xFF) != 44) return;
 	uint64_t clear = kMaxAndDesired | kPackageControl;
 	const int mode = __atomic_load_n(&gHwpTrialMode, __ATOMIC_RELAXED);
-	if (mode >= static_cast<int>(HwpTrial::PerformancePreference))
+	if (gHwpBoostConfigured || mode >= static_cast<int>(HwpTrial::PerformancePreference))
 		clear |= kEnergyPreference;
 	const uint64_t adjusted = (current & ~clear) | 0x383800;
 	if (gWriteMsr(kHwpRequest, adjusted) == 0) {
-		gTrialOriginal[number] = current;
-		gTrialAdjusted[number] = adjusted;
-		if (mode == static_cast<int>(HwpTrial::NativeRequests))
+		gHwpOriginal[number] = current;
+		gHwpAdjusted[number] = adjusted;
+		if (gHwpBoostConfigured || mode == static_cast<int>(HwpTrial::NativeRequests))
 			__atomic_add_fetch(&gHwpNativeWrites, 1, __ATOMIC_RELAXED);
 	}
 }
 
+static bool nativeHwpActive() {
+	return __atomic_load_n(&gHwpBoostOnAC, __ATOMIC_ACQUIRE) ||
+		(__atomic_load_n(&gHwpTrialMode, __ATOMIC_ACQUIRE) == static_cast<int>(HwpTrial::NativeRequests) &&
+		 mach_absolute_time() < __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED));
+}
+
 extern "C" __attribute__((used, noinline, visibility("hidden"))) void hcHwpNativeApply() {
-	if (__atomic_load_n(&gHwpTrialMode, __ATOMIC_ACQUIRE) != static_cast<int>(HwpTrial::NativeRequests) ||
-	    *gXcpmAssertions || mach_absolute_time() >= __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED)) return;
+	if (*gXcpmAssertions || !nativeHwpActive()) return;
 	const boolean_t interrupts = ml_set_interrupts_enabled(false);
-	if (mach_absolute_time() < __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED)) hwpTrialCpu(nullptr);
+	if (nativeHwpActive()) hwpTrialCpu(nullptr);
 	ml_set_interrupts_enabled(interrupts);
 }
 
@@ -557,8 +564,11 @@ SYSCTL_PROC(_debug, OID_AUTO, hc_hwp_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
             hwpTrialSysctl, "I", "Eight-second turbo test: 1 default EPP, 2 performance EPP, 3 native requests");
 
 static int hwpNativeStatusSysctl SYSCTL_HANDLER_ARGS {
-	char status[96];
-	snprintf(status, sizeof(status), "route %s; corrected requests %llu", gHwpNativeReady ? "ready" : "unavailable",
+	char status[128];
+	const char *boost = !gHwpBoostConfigured ? "off" :
+		__atomic_load_n(&gHwpBoostOnAC, __ATOMIC_ACQUIRE) ? "active on AC" : "waiting for AC";
+	snprintf(status, sizeof(status), "route %s; boost %s; corrected requests %llu",
+		gHwpNativeReady ? "ready" : "unavailable", boost,
 		__atomic_load_n(&gHwpNativeWrites, __ATOMIC_RELAXED));
 	return sysctl_handle_string(oidp, status, 0, req);
 }
@@ -598,6 +608,12 @@ static void pwrCheck() {
 }
 static void pwrTick(thread_call_param_t, thread_call_param_t) {
 	pwrCheck();
+	if (gHwpBoostConfigured) {
+		const auto connected = gPwrSrc ? OSDynamicCast(OSBoolean, gPwrSrc->getProperty("ExternalConnected")) : nullptr;
+		const bool onAC = connected && connected->isTrue();
+		const bool wasOnAC = __atomic_exchange_n(&gHwpBoostOnAC, onAC, __ATOMIC_ACQ_REL);
+		if (wasOnAC && !onAC) gRendezvous(hwpTrialCpu, &gHwpBoostConfigured);
+	}
 	uint64_t dl; clock_interval_to_deadline(5, kSecondScale, &dl); thread_call_enter_delayed(gPwrTc, dl);
 }
 // power auto-mode: "bat,ac" e.g. "4,2" or "0" to disable
@@ -788,7 +804,7 @@ static bool hasBytes(mach_vm_address_t fn, size_t len, const uint8_t *pat, size_
 	return false;
 }
 
-static bool installNativeHwpTrial(KernelPatcher &patcher) {
+static bool installNativeHwpHook(KernelPatcher &patcher) {
 	const auto base = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_enable_pstate_ctrs");
 	patcher.clearError();
 	const auto assertions = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_assert_enable");
@@ -1019,27 +1035,32 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 
 static void installHwpDiagnostics(KernelPatcher &patcher) {
 	constexpr auto K = KernelPatcher::KernelID;
-	if (checkKernelArgument("-hchwpdiag")) {
+	const bool diagnostics = checkKernelArgument("-hchwpdiag");
+	const bool boost = checkKernelArgument("-hchwpboost");
+	const bool trial = !boost && diagnostics && checkKernelArgument("-hchwptrial");
+	if (diagnostics || boost) {
 		gReadMsr = reinterpret_cast<int (*)(uint32_t, uint32_t *, uint32_t *)>(patcher.solveSymbol(K, "_rdmsr_carefully"));
 		patcher.clearError();
-		if (gReadMsr) sysctl_register_oid(&sysctl__debug_hc_hwp);
-		else hcLog("HWP diagnostics: safe MSR reader unavailable");
+		if (gReadMsr && diagnostics) sysctl_register_oid(&sysctl__debug_hc_hwp);
+		if (!gReadMsr) hcLog("HWP: safe MSR reader unavailable");
 	}
-	if (gReadMsr && checkKernelArgument("-hchwptrial")) {
+	if (gReadMsr && (boost || trial)) {
 		uint32_t a, b, c, d;
 		cpuidx(1, 0, a, b, c, d);
 		const uint32_t model = ((a >> 4) & 0xF) | ((a >> 12) & 0xF0);
 		if (model == 0x9A) {
 			gWriteMsr = reinterpret_cast<int (*)(uint32_t, uint64_t)>(patcher.solveSymbol(K, "_wrmsr_carefully"));
 			patcher.clearError();
-			if (gWriteMsr && (gHwpTrialCall = thread_call_allocate_with_options(
-					hwpTrialTick, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE))) {
-				if (checkKernelArgument("-hchwpnative")) {
-					gHwpNativeReady = installNativeHwpTrial(patcher);
+			if (gWriteMsr) {
+				if (boost || checkKernelArgument("-hchwpnative")) {
+					gHwpNativeReady = installNativeHwpHook(patcher);
+					gHwpBoostConfigured = gHwpNativeReady && boost;
 					sysctl_register_oid(&sysctl__debug_hc_hwp_native);
-					hcLog("HWP trial: native writer %s", gHwpNativeReady ? "routed" : "signature or route failed");
+					hcLog("HWP: native writer %s", gHwpNativeReady ? "routed" : "signature or route failed");
 				}
-				sysctl_register_oid(&sysctl__debug_hc_hwp_trial);
+				if (trial && (gHwpTrialCall = thread_call_allocate_with_options(
+						hwpTrialTick, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE)))
+					sysctl_register_oid(&sysctl__debug_hc_hwp_trial);
 			}
 		}
 	}
@@ -1087,7 +1108,10 @@ static void hcInstall(KernelPatcher &patcher) {
 		}
 	}
 	sysctl_register_oid(&sysctl__debug_hc_power);
-	if (gState == 1 && (gPwrTc = thread_call_allocate(pwrTick, nullptr)) && gPwrSrc) thread_call_enter(gPwrTc);
+	if (gState == 1 || gHwpBoostConfigured) {
+		gPwrTc = thread_call_allocate_with_options(pwrTick, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+		if (gPwrTc && gPwrSrc) thread_call_enter(gPwrTc);
+	}
 }
 
 static const char *bootargOff[] {"-hcoff"};
