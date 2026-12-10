@@ -111,6 +111,7 @@ private:
 	__attribute__((noinline)) bool processDisplay13Framebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	__attribute__((noinline)) void installTGLEDPRefDiagRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	// Separate from generation-selected SKL/ICL patch modules.
 	bool tglRequested {false};
 	bool tglActive {false};
@@ -127,6 +128,9 @@ private:
     bool adlsPLLTableReady {},adlsClockReady {},adlsPowerReady {},adlsPanelPWMReady {};
  XELP::PanelPWM adlsPanelPWM;
  mach_vm_address_t orgADLSLightUpEDP {},orgADLSPanelBacklight {};
+ mach_vm_address_t orgTGLFramebufferWakeEpoch {};
+ static uint32_t wrapTGLFramebufferWakeEpoch(IOService *framebuffer,uint32_t requested);
+
  static bool adlsPanelPWMTarget(void *controller,void *&access,void *&power);
  static bool adlsCapturePanelPWM(void *controller);
  static uint32_t wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void *timing);
@@ -737,6 +741,9 @@ private:
 	mach_vm_address_t tglEnablePG {}, tglDisablePG {}, tglPortByDDI {};
 	mach_vm_address_t orgTGLEnableAUXPower {}, orgTGLDisableAUXPower {};
 	bool tglAUXParentReady {false};
+	// Read-only experimental native AUX/DDI reference receipts on DDI0.
+	// This never changes donor reference counts or touches MMIO.
+	bool tglEDPRefDiagRequested {false};
 	void *tglAUXParentOwner {};
 	// Qualified PHY backends only; immutable while AUX references are live.
 	// Explicit fixed-DP wiring selects the common TC1..6 backend.
@@ -788,6 +795,7 @@ private:
 	static void wrapTGLEnableAUXPower(void *power, uint32_t ddi);
 	static void wrapTGLDisableAUXPower(void *power, uint32_t ddi);
 	static uint32_t wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint32_t length, bool flag);
+	static void tglRunAUXWitness(void *port, bool done, uint32_t result);
 	static void tglTimeEvent(uint32_t stage, uint32_t id, bool done, uint32_t arg, uint32_t result);
 
 	mach_vm_address_t orgTGLTrainingPattern {}, orgTGLPowerDDIState {};
@@ -933,7 +941,7 @@ private:
 	static void wrapTGLHostSWInterrupt(void *streamer, void *source, int count);
 	static void wrapTGLHostCSBIDPanic(const uint32_t *entry);
 	static void wrapTGLHostCSB(void *streamer, uint32_t *entry, uint32_t *index);
-	bool installTGLCSB12(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+	bool installTGLCSB12(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size, bool s0IRQEntryQualified);
 	mach_vm_address_t orgTGLCSBInit {}, orgTGLCSBReset {}, orgTGLCSBWake {}, orgTGLCSBProcess {};
 	static bool wrapTGLCSBInit(void *streamer, void *owner, void *loop, void *scheduler, unsigned engine);
 	static void wrapTGLCSBReset(void *streamer);
