@@ -441,6 +441,73 @@ static int hwpSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, hc_hwp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, hwpSysctl, "A", "Read-only Intel power telemetry");
 
+// Short, opt-in Alder Lake-P experiment. Leave the package request and all power limits alone.
+static constexpr uint32_t kHwpRequest = 0x774;
+static constexpr uint64_t kPackageControl = 1ULL << 42;
+static constexpr uint64_t kMaxAndDesired = 0xFFFF00;
+static int (*gWriteMsr)(uint32_t, uint64_t) = nullptr;
+static thread_call_t gHwpTrialCall = nullptr;
+static uint64_t gHwpTrialEnd;
+static bool gHwpTrialRunning;
+static uint64_t gTrialOriginal[64] {}, gTrialAdjusted[64] {};
+
+static bool readHwpMsr(uint32_t msr, uint64_t &value) {
+	uint32_t low = 0, high = 0;
+	if (gReadMsr(msr, &low, &high) != 0) return false;
+	value = (uint64_t(high) << 32) | low;
+	return true;
+}
+
+static void hwpTrialCpu(void *context) {
+	const int number = gCpuNumber();
+	if (number < 0 || number >= 64 || gCoreType[number] != 0x40) return;
+	const bool restore = context != nullptr;
+	uint64_t current = 0;
+	if (!readHwpMsr(kHwpRequest, current)) return;
+	if (restore) {
+		if (gTrialAdjusted[number] && current == gTrialAdjusted[number])
+			gWriteMsr(kHwpRequest, gTrialOriginal[number]);
+		gTrialAdjusted[number] = 0;
+		return;
+	}
+	// macOS is asking for the full stock turbo ratio. Other requests retain their policy.
+	if ((current & kMaxAndDesired) != 0x2C2C00) return;
+	uint64_t enabled = 0, capabilities = 0, ratios = 0;
+	if (!readHwpMsr(0x770, enabled) || !(enabled & 1) ||
+	    !readHwpMsr(0x771, capabilities) || (capabilities & 0xFF) != 56 ||
+	    !readHwpMsr(0x1AD, ratios) || (ratios & 0xFF) != 44) return;
+	const uint64_t adjusted = (current & ~(kMaxAndDesired | kPackageControl)) | 0x383800;
+	if (gWriteMsr(kHwpRequest, adjusted) == 0) {
+		gTrialOriginal[number] = current;
+		gTrialAdjusted[number] = adjusted;
+	}
+}
+
+static void hwpTrialTick(thread_call_param_t, thread_call_param_t) {
+	const bool restore = mach_absolute_time() >= gHwpTrialEnd;
+	gRendezvous(hwpTrialCpu, restore ? &gHwpTrialEnd : nullptr);
+	if (restore) {
+		__atomic_store_n(&gHwpTrialRunning, false, __ATOMIC_RELEASE);
+		return;
+	}
+	uint64_t next;
+	clock_interval_to_deadline(10, kMillisecondScale, &next);
+	thread_call_enter_delayed(gHwpTrialCall, next);
+}
+
+static int hwpTrialSysctl SYSCTL_HANDLER_ARGS {
+	int value = __atomic_load_n(&gHwpTrialRunning, __ATOMIC_ACQUIRE);
+	const int error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error || !req->newptr) return error;
+	if (value != 1) return EINVAL;
+	if (__atomic_exchange_n(&gHwpTrialRunning, true, __ATOMIC_ACQ_REL)) return EBUSY;
+	clock_interval_to_deadline(8, kSecondScale, &gHwpTrialEnd);
+	thread_call_enter(gHwpTrialCall);
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, hc_hwp_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            hwpTrialSysctl, "I", "Run an eight-second stock turbo request comparison");
+
 static int smtSysctl SYSCTL_HANDLER_ARGS {
 	int v = gSmtOn; const int e = sysctl_handle_int(oidp, &v, 0, req);
 	if (!e && req->newptr) { gSmtOn = v ? 1 : 0; hcLog("smt %s", gSmtOn ? "on" : "off"); }
@@ -876,6 +943,17 @@ static void hcInstall(KernelPatcher &patcher) {
 		patcher.clearError();
 		if (gReadMsr) sysctl_register_oid(&sysctl__debug_hc_hwp);
 		else hcLog("HWP diagnostics: safe MSR reader unavailable");
+	}
+	if (gReadMsr && checkKernelArgument("-hchwptrial")) {
+		cpuidx(1, 0, a, b, c, d);
+		const uint32_t model = ((a >> 4) & 0xF) | ((a >> 12) & 0xF0);
+		if (model == 0x9A) {
+			gWriteMsr = reinterpret_cast<int (*)(uint32_t, uint64_t)>(patcher.solveSymbol(K, "_wrmsr_carefully"));
+			patcher.clearError();
+			if (gWriteMsr && (gHwpTrialCall = thread_call_allocate_with_options(
+					hwpTrialTick, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE)))
+				sysctl_register_oid(&sysctl__debug_hc_hwp_trial);
+		}
 	}
 	schedInstall(patcher, fn);
 	perfInstall(patcher);
