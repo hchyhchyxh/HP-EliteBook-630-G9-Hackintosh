@@ -21,6 +21,23 @@ struct RGBStreamDepth {
         return true;
     }
 };
+
+// Display13 PIPE_MISC encodes RGB 8 bpc as 1, while an HDMI transcoder
+// encodes 8 bpc as 0. Change the pipe plan only if the native link plan
+// already selects that depth, so TMDS clock and sink negotiation stay valid.
+constexpr uint32_t HDMITranscoderFormatMask = 0xff700000U;
+constexpr uint32_t RGBPipeEncodingMask = 0x08000800U;
+constexpr uint32_t PipeDepthMask = 0xe0U;
+constexpr uint32_t PipeRGB8 = 0x20U;
+
+inline bool hdmiRGB8PipePlan(const uint32_t *mode, unsigned ddi, uint32_t &pipeMisc) {
+    if (ddi >= 7 || (mode[12] & RGBPipeEncodingMask) ||
+        (mode[1] & HDMITranscoderFormatMask) != (0x80000000U | ((ddi + 1) << 27)))
+        return false;
+    pipeMisc = (mode[12] & ~PipeDepthMask) | PipeRGB8;
+    return true;
+}
+
 // setupPlane prepares the next scanout before hwRegsNeedUpdate. A queued
 // native layout can already differ while PLANE_SURFLIVE still shows the GOP.
 inline bool samePlane(const Display13FBMemory::Readout &boot,const void *plane) {

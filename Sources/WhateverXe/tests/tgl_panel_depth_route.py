@@ -7,6 +7,8 @@ s=(root/'WhateverXe/kern_xe.cpp').read_text()
 a=s.index('// The donor copies a complete timing')
 b=s.index('// TGL/Xe-LP has no dedicated eDP transcoder',a)
 install=s[a:b]
+# A competing route leaves the registered panel contract incomplete.
+assert s.count('"__ZN31AppleIntelFramebufferController21configureModeSetHooksEP21AppleIntelFramebufferP29IODetailedTimingInformationV2"') == 1
 if len(sys.argv)>1:
  donor=Path(sys.argv[1]).read_bytes()
  for name,off in [('entry',0x50142),('call',0x4fa13)]:
@@ -35,7 +37,7 @@ code=r'''
 #include <cstdio>
 using mach_vm_address_t=uintptr_t;
 
-unsigned calls=0,published=0;uint64_t record[5];
+unsigned calls=0,hdmiCalls=0,published=0;uint64_t record[5];
 struct Root {void setProperty(const char *,void *p,size_t n){assert(n==40);memcpy(record,p,n);++published;}} root;
 struct IORegistryEntry {static Root *getRegistryRoot(){return &root;}};
 void *tglAUXLock=&root;
@@ -53,6 +55,7 @@ struct XE {
  Ports firmwarePorts;mach_vm_address_t orgTGLModeTiming;
  static uint32_t tglPanelDepthPort(void *);
  static void wrapTGLModeTiming(void *,void *,void *);
+ static void applyDisplay13HDMIModeTiming(void *,void *,uintptr_t) { assert(calls==hdmiCalls+1);++hdmiCalls; }
 } state,*callbackXE=&state;
 struct TGLPanelDepthCache {void *port;uint32_t maximum;};
 TGLPanelDepthCache tglPanelDepthCache[2];
@@ -70,7 +73,7 @@ int main(){
  put(timing,0x88,uint16_t(1));put(timing,0x8A,uint16_t(2));
  // A stale/unspecified RDI is expected, not a reason to reject the valid FB.
  XE::wrapTGLModeTiming(nullptr,fb,timing);
- assert(calls==1 && published==1 && record[1]==6 && record[3]==2 && record[4]==1);
+ assert(calls==1 && hdmiCalls==1 && published==1 && record[1]==6 && record[3]==2 && record[4]==1);
  for(unsigned test=0;test<7;++test){
   put(timing,0x8A,uint16_t(2));unsigned before=published;
   state.tglActive=test!=0;state.tglPanelDepthReady=test!=1;

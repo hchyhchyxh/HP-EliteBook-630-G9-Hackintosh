@@ -98,6 +98,22 @@ int main(int argc,char **argv){
   auto b=table({p});auto q=parse(b.data(),b.size(),Family::TigerLake);assert(q.valid()&&!q.hdmi(3).hdmi);
  }
  auto dup=table({{0x60d2,1,2},{0x60d2,7,2}});assert(parse(dup.data(),dup.size(),Family::TigerLake).status==Status::Conflict);
+ for(bool hdmiFirst:{false,true}) {
+  const Port panelA{0x1806,10,3,0x40,0xc0},panelB{0x1806,7,0,0x10,0xc0},hdmiB{0x60d2,1,2,0,0xc0};
+  auto board=table({panelA,hdmiFirst?hdmiB:panelB,hdmiFirst?panelB:hdmiB,{0x68c6,13,3,0x60,0xc0,3}});
+  w16(board,64,256);
+  w16(board,78,8);w16(board,117,hdmiFirst?4:0x80);w16(board,156,hdmiFirst?0x80:4);
+  checksum(board);
+  const auto old=board;
+  assert(parse(board.data(),board.size(),Family::AlderLakeP).status==Status::Conflict);
+  const auto fixed=parse(board.data(),board.size(),Family::AlderLakeP,nullptr,true);
+  assert(fixed.status==Status::Valid && fixed.present==0xb && fixed.ambiguous==9);
+  assert(fixed.port[0].internal() && fixed.port[1].fixedTMDS() && fixed.port[3].dp());
+  assert(fixed.hdmi(3).hdmi==2 && fixed.hdmi(3).ddc[1]==2 && board==old);
+  assert(parse(board.data(),board.size(),Family::AlderLakeN,nullptr,true).status==Status::Conflict);
+  board[(hdmiFirst?117:156)+19]=1;
+  assert(parse(board.data(),board.size(),Family::AlderLakeP,nullptr,true).status==Status::Conflict);
+ }
  for(size_t len=0;len<bytes.size();++len)assert(!parse(bytes.data(),len,Family::TigerLake).valid());
  // An otherwise valid firmware table can carry a stale checksum. Do not
  // lose its actual connector wiring or silently normalize the source data.

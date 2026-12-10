@@ -214,7 +214,16 @@ inline uint32_t ddi(Family family,uint32_t dvo) {
     }
     return PortCount;
 }
-inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr) {
+inline bool comboBPanelPlaceholder(const uint8_t *c) {
+    return u16(c)==0x80 && u16(c+2)==0x1806 && c[16]==7 &&
+        c[19]==0 && c[23]==0xc0 && c[25]==0x10 && c[33]==0;
+}
+inline bool comboBFixedHDMI(const uint8_t *c) {
+    return u16(c)==4 && u16(c+2)==0x60d2 && c[16]==1 &&
+        c[19]==2 && c[23]==0xc0 && c[25]==0 && c[33]==0;
+}
+inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr,
+                   bool preferConfirmedComboBHDMI=false) {
     Ports r;
     if(!data || !length)return r;
     if(displayAdapter(family)==DisplayAdapter::Unknown){r.status=Status::Platform;return r;}
@@ -262,7 +271,20 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
             // Identical wire records carry no competing ownership. Preserve
             // every byte (including the native handle) when deciding equality.
             if(!memcmp(records[d],c,stride))continue;
-            r.status=Status::Conflict;return r;
+            // This Alder Lake-U VBT describes the real panel on A and
+            // lists both an unused panel record and fixed HDMI on Combo B.
+            // Keep the same routing as the working driver for this pair.
+            const auto panel=records[0];
+            const bool knownPair=preferConfirmedComboBHDMI && family==Family::AlderLakeP &&
+                r.version==256 && d==1 && panel && u16(panel)==8 && u16(panel+2)==0x1806 &&
+                panel[16]==10 && panel[25]==0x40;
+            if (!knownPair) { r.status=Status::Conflict;return r; }
+            if (comboBFixedHDMI(records[d]) && comboBPanelPlaceholder(c)) continue;
+            if (!comboBPanelPlaceholder(records[d]) || !comboBFixedHDMI(c)) {
+                r.status=Status::Conflict;return r;
+            }
+            if (panelHandle==u16(records[d])) panelHandle=u16(panel);
+            r.ambiguous&=~(1U<<d);
         }
         records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);
         auto &q=r.port[d];q.type=type;q.dvo=c[16];q.ddc=c[19];q.aux=c[25];q.flags=c[23];q.capabilities=c[33];q.hdmiPreset=c[7]&31;

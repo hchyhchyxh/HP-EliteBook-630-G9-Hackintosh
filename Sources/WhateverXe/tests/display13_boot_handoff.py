@@ -27,6 +27,9 @@ struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegist
 ''')
 base=r'''
 #include <cassert>
+#include <IOKit/graphics/IOGraphicsTypes.h>
+#undef kIOReturnSuccess
+#undef kIOReturnNotReady
 #include "kern_display13_handoff.hpp"
 #include "kern_display13_panel.hpp"
 #include "kern_dsi_panel.hpp"
@@ -55,6 +58,8 @@ base=base.replace('struct Context {','''struct Context {
 base=base.replace('struct XE {','''struct XE {
  bool display13FBIRQReady=true,display13FBBootHandoffHookReady=true;
  uintptr_t orgAlderLakeNSetupWorkLoop=0,orgBootModeCompare=0,orgBootResourceInit=0,bootModeCaller=0;
+ uintptr_t display13HDMIModeCaller=0;
+ static void applyDisplay13HDMIModeTiming(void*,void*,uintptr_t);
  uintptr_t orgTGLPathLookup=0,orgDisplay13PortTraining=0;
  uintptr_t tglRetainedModeCaller=1,orgTGLRetainedMode=0,orgTGLRegisterRead=0,orgTGLRegisterWrite=0;
  static bool wrapTGLRetainedMode(void*,void*,void*,void*,const void*,void*);
@@ -103,10 +108,17 @@ methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::di
 # Invoke the registered mutating caller on the Display12 side of the same producer.
 methods += '\n#define __builtin_return_address(n) uintptr_t(1)\n' + fn('bool XE::wrapTGLRetainedMode(')
 methods += '\n#undef __builtin_return_address\n' + fn('bool XE::prepareDisplay12RGBMode(')
+methods += '\n' + fn('void XE::applyDisplay13HDMIModeTiming(')
+
 boundaries='''
 struct Display13FBBootIO:Display13FBPowerIO {
  bool readable(uint32_t r){return r<0x1000000;}
 };
+bool hdmi8PipeOptIn=false;
+bool checkKernelArgument(const char *name) {
+ assert(!strcmp(name,"-wex-hdmi8-pipe"));
+ return hdmi8PipeOptIn;
+}
 void *accelOwner=nullptr;
 bool adlnSharedBinding(void *ctl,void *accel){return ctl==display13FBPower.controller && accel==accelOwner;}
 bool adlnIRQOwner(IOService*p){return p==display13FBPower.controller;}
@@ -539,7 +551,72 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
 }
 unsigned noMode(void*,int,void*,void*){return 1;}
 bool noSDP(void*,void*,const void*){return false;}
+void hdmiRGB8Mode() {
+ Fixture f(1,2,1);Map map;setup(f,map,1,2,4,20);
+ auto &c=display13FBPower;
+ f.wiring.hdmi=2;f.wiring.panel=1;f.wiring.dp=0;
+ f.wiring.ddc[0]=0;f.wiring.ddc[1]=2;
+ assert(Display13FBTopology::apply(f.platform,sizeof(f.platform),f.donor,f.wiring));
+ state.adlnOutputWiring=f.wiring;
+ state.orgBootModeCompare=reinterpret_cast<uintptr_t>(nativeCompare);
+ c.pipe[2].memoryFramebuffer=reinterpret_cast<IOService *>(f.fb);
+ f.attach();
+ assert(XE::display13HDMIPort(f.port));
+ alignas(8) uint8_t timing[0xa0]{};put(timing,0x88,uint16_t(1));
+ constexpr uint32_t link=0x90030000, wrongPipe=0x51, rgb8Pipe=0x31;
+ const auto verify=[&](uint32_t linkPlan,uint32_t pipePlan,uint32_t expectedPipe,bool full) {
+  uint32_t plan[60]{}, expected[60]{};
+  plan[1]=linkPlan;plan[3]=0x41;plan[12]=pipePlan;plan[14]=0x123456;
+  memcpy(expected,plan,sizeof(plan));expected[12]=expectedPipe;
+  memcpy(f.path+0x128,expected,sizeof(expected));
+  map.writes.clear();
+  assert(XE::selectBootMode(f.ctl,f.fb,f.path,plan,timing,nullptr)==full);
+  assert(!memcmp(plan,expected,sizeof(plan)) && map.writes.empty());
+ };
+ state.xeProfile=XELP::identify(0x46A88086,12);
+ map.regs[0x62400]=link;map.regs[0x72030]=wrongPipe;
+ verify(link,wrongPipe,wrongPipe,false);
+ hdmi8PipeOptIn=true;
+ verify(link,wrongPipe,rgb8Pipe,true);
+ map.regs[0x72030]=rgb8Pipe;
+ verify(link,wrongPipe,rgb8Pipe,false);
+ map.regs[0x62400]=link|0x100000;
+ verify(link,wrongPipe,rgb8Pipe,true);
+ verify(link|0x100000,wrongPipe,wrongPipe,false);
+ verify(link|0x02000000,wrongPipe,wrongPipe,false);
+ verify(link|0x01000000,wrongPipe,wrongPipe,false);
+ verify(link,wrongPipe|0x800,wrongPipe|0x800,false);
+ put(f.port,0x120,0U);
+ verify(link,wrongPipe,wrongPipe,false);
+ put(f.port,0x120,1U);
+ state.xeProfile=XELP::identify(0x46A88086,12,0x9A498086);
+ verify(link,wrongPipe,wrongPipe,false);
+ state.xeProfile=XELP::identify(0x46A68086,12);
+ verify(link,wrongPipe,wrongPipe,false);
+ hdmi8PipeOptIn=false;
+
+ state.display13HDMIModeCaller=2;
+ uintptr_t timingCaller=2;
+ const auto color=[&](uint16_t encoding,uint16_t range,bool changed) {
+  IODetailedTimingInformationV2 request{};
+  request.pixelClock=241500000;
+  request.horizontalActive=2560;request.verticalActive=1440;
+  request.pixelEncoding=encoding;request.bitsPerColorComponent=4;
+  request.colorimetry=encoding==2 ? 0x80 : 2;request.dynamicRange=range;
+  auto expected=request;
+  if(changed) {expected.pixelEncoding=1;expected.bitsPerColorComponent=2;expected.colorimetry=2;}
+  XE::applyDisplay13HDMIModeTiming(f.fb,&request,timingCaller);
+  assert(!memcmp(&request,&expected,sizeof(request)));
+ };
+ timingCaller=1;color(2,1,false);
+ timingCaller=2;color(2,1,true);color(1,1,true);color(2,0,true);
+ color(4,1,false);color(8,1,false);color(2,2,false);
+ put(f.path,0x32b0,f.path+0);color(2,1,false);
+ put(f.path,0x32b0,f.fb+0);put(f.port,0x120,0U);color(2,1,false);
+ put(f.port,0x120,1U);put(f.fb,0x49e8,2U);color(2,1,false);
+}
 int main(int argc,char **argv){
+ hdmiRGB8Mode();
  if(argc>1){
   std::ifstream input(argv[1],std::ios::binary);std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),{});
   donor=static_cast<uint8_t*>(mmap(nullptr,0x400000,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE,-1,0));

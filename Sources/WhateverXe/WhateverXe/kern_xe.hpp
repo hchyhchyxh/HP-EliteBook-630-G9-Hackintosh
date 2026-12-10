@@ -264,7 +264,9 @@ private:
  unsigned display13PreparedDDI {UINT32_MAX};
  bool prepareDisplay13BootScanout(IOPCIDevice *);
  mach_vm_address_t orgBootModeCompare {}, bootModeCaller {}, orgBootResourceInit {};
+ mach_vm_address_t display13HDMIModeCaller {};
  static bool wrapBootModeCompare(void *,void *,void *,void *,const void *,void *);
+ static void applyDisplay13HDMIModeTiming(void *,void *,uintptr_t);
  static bool prepareDisplay13RGBMode(void *,void *,void *,uint32_t *,const void *,bool retained);
  static bool selectBootMode(void *,void *,void *,void *,const void *,void *);
  static void *wrapBootResourceInit(void *,uint32_t,void *);

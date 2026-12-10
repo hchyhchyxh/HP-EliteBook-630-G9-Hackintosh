@@ -7337,6 +7337,39 @@ bool XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const vo
     return selectBootMode(ctl,fb,path,params,timing,scaler);
 }
 
+void XE::applyDisplay13HDMIModeTiming(void *fb,void *rawTiming,uintptr_t caller) {
+    static_assert(sizeof(IODetailedTimingInformationV2)==0xa0 && offsetof(IODetailedTimingInformationV2,pixelEncoding)==0x88,
+        "HDMI mode hook uses the donor's timing-copy layout");
+    auto self=callbackXE;
+    if (!self->display13HDMIModeCaller || caller!=self->display13HDMIModeCaller || !fb || !rawTiming) return;
+    auto timing=static_cast<IODetailedTimingInformationV2 *>(rawTiming);
+
+    using Display13FBMemory::field;
+    const auto owner=display13FBPower.controller;
+    // This donor call leaves RDI unspecified. Verify the framebuffer's
+    // controller and the reciprocal single-path binding instead.
+    const auto framebuffer=static_cast<OSObject *>(fb);
+    if (!owner || framebuffer->getMetaClass()->getClassSize()<0x4b90 || field<void *>(fb,0x1d0)!=owner) return;
+    const auto path=Display13FBMemory::singlePath<OSObject *>(fb);
+    if (!path || path->getMetaClass()->getClassSize()<0x3730 || field<void *>(path,0x32b0)!=fb) return;
+    const auto port=field<void *>(path,0x3648);
+    if (!display13HDMIPort(port) || field<uint32_t>(port,0x120)!=1 || field<uint32_t *>(port,0x548)[0]!=1) return;
+
+    const auto encoding=timing->pixelEncoding;
+    const auto depth=timing->bitsPerColorComponent;
+    const auto colorimetry=timing->colorimetry;
+    const auto range=timing->dynamicRange;
+    if ((encoding!=kIOPixelEncodingRGB444 && encoding!=kIOPixelEncodingYCbCr444) ||
+        (range!=kIODynamicRangeSDR && range!=kIODynamicRangeNotSupported)) return;
+
+    timing->pixelEncoding=kIOPixelEncodingRGB444;
+    timing->bitsPerColorComponent=kIOBitsPerColorComponent8;
+    if (encoding==kIOPixelEncodingYCbCr444) timing->colorimetry=kIOColorimetrysRGB;
+    uint64_t record[]={1,timing->pixelClock,encoding,depth,colorimetry,range,
+        timing->pixelEncoding,timing->bitsPerColorComponent,timing->colorimetry};
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIRGB8TimingLast",record,sizeof(record));
+}
+
 // hwSetMode copies the proposed MSA to the path cache on a partial modeset
 // without writing it to the transcoder. Both must describe the surviving SST
 // stream. The display lock is held. Only the retained phase accesses hardware.
@@ -7350,7 +7383,28 @@ bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,co
     if (pipe>=3 || c.pipe[pipe].memoryFramebuffer!=fb || c.pipe[pipe].destroyingPath ||
         Display13FBMemory::singlePath<void *>(fb)!=path || (retained && field<uint32_t>(path,0x3644)!=2))
         return true;
-    auto port=display13SSTPort(field<void *>(path,0x3648));
+    const auto rawPort=field<void *>(path,0x3648);
+    const auto &profile=callbackXE->xeProfile;
+    if (profile.identity==0x46A88086U && profile.mobileDisplay13() && !profile.overridden() &&
+        checkKernelArgument("-wex-hdmi8-pipe") && display13HDMIPort(rawPort)) {
+        using namespace Display13Handoff;
+        const auto ddi=field<uint32_t>(rawPort,0x120);
+        if (ddi!=field<uint32_t *>(rawPort,0x548)[0]) return true;
+        uint32_t pipeMisc=0;
+        if (!hdmiRGB8PipePlan(mode,ddi,pipeMisc)) return true;
+        mode[12]=pipeMisc;
+        if (!retained) return true;
+
+        // A partial update leaves the live pipe format alone. Use a full
+        // native modeset if the RGB format cannot be verified on this pipe.
+        Display13FBBootIO power{c.map};
+        if (!c.bridge.outputHeld(power,ddi,pipe)) return false;
+        Display13FBSSTIO io{c.map};
+        const auto bank=pipe*0x1000;
+        return (io.read(0x60400+bank)&HDMITranscoderFormatMask)==(mode[1]&HDMITranscoderFormatMask) &&
+            (io.read(0x70030+bank)&(RGBPipeEncodingMask|PipeDepthMask))==PipeRGB8;
+    }
+    auto port=display13SSTPort(rawPort);
     if (!port) return true;
     const auto ddi=field<uint32_t>(port,0x120);
     Display13Handoff::RGBStreamDepth depth {};
@@ -14729,6 +14783,11 @@ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_
 					!memcmp(reinterpret_cast<void *>(address+0x4FA13),call,sizeof(call));
 				KernelPatcher::RouteRequest route(symbol,wrapTGLModeTiming,orgTGLModeTiming);
 				tglPanelDepthReady=known && patcher.routeMultiple(index,&route,1,address,size);
+				if (display13FramebufferRequested && xeProfile.identity==0x46A88086U && !xeProfile.overridden() &&
+				    checkKernelArgument("-wex-hdmi-sdr-rgb8")) {
+					if (tglPanelDepthReady) display13HDMIModeCaller=address+0x4fa1e;
+					IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIRGB8TimingHookReady",bool(display13HDMIModeCaller));
+				}
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLPanelDepthReady",tglPanelDepthReady);
 				patcher.clearError();
 			}
@@ -18944,6 +19003,7 @@ void XE::cachePanelDepth(void *port,uint32_t block,const uint8_t *data,uint32_t 
 
 void XE::wrapTGLModeTiming(void *controller,void *fb,void *timing) {
  FunctionCast(wrapTGLModeTiming,callbackXE->orgTGLModeTiming)(controller,fb,timing);
+ applyDisplay13HDMIModeTiming(fb,timing,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
  auto b=static_cast<uint8_t *>(fb);auto t=static_cast<uint8_t *>(timing);
  // The exact donor callback does not use its controller argument; its caller
  // consequently leaves RDI unspecified after memcpy. Recover the owner from
