@@ -1,0 +1,21 @@
+# Upstream license copies
+
+- OpenCorePkg: https://github.com/acidanthera/OpenCorePkg/blob/1.0.8/LICENSE.txt
+- Lilu: https://github.com/acidanthera/Lilu/blob/1.7.2/LICENSE.txt
+- AMFIAnchor: https://github.com/b00t0x/AMFIAnchor/blob/main/LICENSE.txt
+- ForbiddenItlwm: https://github.com/retropineaple/ForbiddenItlwm/blob/v0.7.0-beta.3/LICENSE
+- itlwm: https://github.com/OpenIntelWireless/itlwm/blob/v2.3.0/LICENSE
+- PC711Probe: https://github.com/hrx114514x/PC711Probe/blob/v1.8.1/LICENSE
+- AppleALC: https://github.com/acidanthera/AppleALC/blob/1.9.8/LICENSE.txt
+- BrcmPatchRAM: https://github.com/acidanthera/BrcmPatchRAM/blob/2.7.2/LICENSE
+- DebugEnhancer: https://github.com/acidanthera/DebugEnhancer/blob/1.1.1/LICENSE.txt
+- ECEnabler: see upstream notice
+- IntelBluetoothFirmware: https://github.com/OpenIntelWireless/IntelBluetoothFirmware/blob/master/LICENSE
+- IntelMausi: https://github.com/acidanthera/IntelMausi/blob/1.0.8/LICENSE.txt
+- RealtekRTL8111: see upstream notice
+- RestrictEvents: https://github.com/acidanthera/RestrictEvents/blob/1.1.6/LICENSE.txt
+- VirtualSMC: https://github.com/acidanthera/VirtualSMC/blob/1.3.8/LICENSE.txt
+- VoodooI2C: https://github.com/VoodooI2C/VoodooI2C/blob/v2.9.1/LICENSE.txt
+- VoodooI2CHID: see upstream notice
+- VoodooPS2: https://github.com/acidanthera/VoodooPS2/blob/2.3.7/LICENSE.md
+- S0ixStandby: https://github.com/labrouss/S0ixStandby/blob/v0.8.2/LICENSE
