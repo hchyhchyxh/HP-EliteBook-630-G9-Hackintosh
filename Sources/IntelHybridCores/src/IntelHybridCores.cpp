@@ -1017,32 +1017,8 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 	hcLog("scheduler: hooked, mode %d%s%s", gMode, gStrictOk ? ", strict available" : "", gSmtAware ? ", SMT aware" : "");
 }
 
-static void hcInstall(KernelPatcher &patcher) {
-	sysctl_register_oid(&sysctl__debug_hc_mode); sysctl_register_oid(&sysctl__debug_hc_stat); sysctl_register_oid(&sysctl__debug_hc_log);
-	pl1Install();   // independent of the hybrid part: also on non-hybrid Intel CPUs
-	if (auto dict = IOService::serviceMatching("IOPMPowerSource")) {   // battery/AC source for hcpower and hcpl1
-		gPwrNotifier = IOService::addMatchingNotification(gIOPublishNotification, dict, pwrSourcePublished, nullptr);
-		dict->release();
-	}
-	uint32_t a, b, c, d;
-	cpuidx(7, 0, a, b, c, d);
-	if (!((d >> 15) & 1)) { gState = 4; hcLog("not a hybrid CPU (CPUID.07H:EDX[15] = 0), nothing to do"); return; }
-	auto K = KernelPatcher::KernelID;
-	mach_vm_address_t fn = patcher.solveSymbol(K, "_choose_processor_smt"); patcher.clearError();
-	gQos = reinterpret_cast<int (*)(void *, int)>(patcher.solveSymbol(K, "_proc_get_effective_thread_policy")); patcher.clearError();
-	gProcArray = reinterpret_cast<void **>(patcher.solveSymbol(K, "_processor_array")); patcher.clearError();
-	gCpuNumber = reinterpret_cast<int (*)()>(patcher.solveSymbol(K, "_cpu_number")); patcher.clearError();
-	gRendezvous = reinterpret_cast<void (*)(void (*)(void *), void *)>(patcher.solveSymbol(K, "_mp_rendezvous_no_intrs")); patcher.clearError();
-	if (!fn || !gQos || !gProcArray || !gCpuNumber || !gRendezvous) { gState = 2; hcLog("kernel symbols not found"); return; }
-	gRendezvous(hcProbe, nullptr);
-	for (uint32_t i = 0; i < 64; i++) {
-		if (!gProcArray[i]) continue;
-		if (fld<uint32_t>(gProcArray[i], kCpuIdOff) != i) { gState = 3; hcLog("processor_array[%u].cpu_id differs: kernel layout unknown", i); return; }
-		if (gCoreType[i] == 0x40) gPMask |= 1ULL << i;
-		else if (gCoreType[i] == 0x20) gEMask |= 1ULL << i;
-	}
-	if (!gPMask || !gEMask) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx, need both", gPMask, gEMask); return; }
-	hcLog("CPUs: P 0x%llx E 0x%llx", gPMask, gEMask);
+static void installHwpDiagnostics(KernelPatcher &patcher) {
+	constexpr auto K = KernelPatcher::KernelID;
 	if (checkKernelArgument("-hchwpdiag")) {
 		gReadMsr = reinterpret_cast<int (*)(uint32_t, uint32_t *, uint32_t *)>(patcher.solveSymbol(K, "_rdmsr_carefully"));
 		patcher.clearError();
@@ -1050,6 +1026,7 @@ static void hcInstall(KernelPatcher &patcher) {
 		else hcLog("HWP diagnostics: safe MSR reader unavailable");
 	}
 	if (gReadMsr && checkKernelArgument("-hchwptrial")) {
+		uint32_t a, b, c, d;
 		cpuidx(1, 0, a, b, c, d);
 		const uint32_t model = ((a >> 4) & 0xF) | ((a >> 12) & 0xF0);
 		if (model == 0x9A) {
@@ -1066,6 +1043,37 @@ static void hcInstall(KernelPatcher &patcher) {
 			}
 		}
 	}
+}
+
+static void hcInstall(KernelPatcher &patcher) {
+	sysctl_register_oid(&sysctl__debug_hc_mode); sysctl_register_oid(&sysctl__debug_hc_stat); sysctl_register_oid(&sysctl__debug_hc_log);
+	pl1Install();   // independent of the hybrid part: also on non-hybrid Intel CPUs
+	if (auto dict = IOService::serviceMatching("IOPMPowerSource")) {   // battery/AC source for hcpower and hcpl1
+		gPwrNotifier = IOService::addMatchingNotification(gIOPublishNotification, dict, pwrSourcePublished, nullptr);
+		dict->release();
+	}
+	uint32_t a, b, c, d;
+	cpuidx(7, 0, a, b, c, d);
+	if (!((d >> 15) & 1)) { gState = 4; hcLog("not a hybrid CPU (CPUID.07H:EDX[15] = 0), nothing to do"); return; }
+	auto K = KernelPatcher::KernelID;
+	gCpuNumber = reinterpret_cast<int (*)()>(patcher.solveSymbol(K, "_cpu_number")); patcher.clearError();
+	gRendezvous = reinterpret_cast<void (*)(void (*)(void *), void *)>(patcher.solveSymbol(K, "_mp_rendezvous_no_intrs")); patcher.clearError();
+	if (!gCpuNumber || !gRendezvous) { gState = 2; hcLog("CPU probe symbols not found"); return; }
+	gRendezvous(hcProbe, nullptr);
+	// Keep HWP diagnostics usable when booting with a single P-core for a turbo comparison.
+	installHwpDiagnostics(patcher);
+	mach_vm_address_t fn = patcher.solveSymbol(K, "_choose_processor_smt"); patcher.clearError();
+	gQos = reinterpret_cast<int (*)(void *, int)>(patcher.solveSymbol(K, "_proc_get_effective_thread_policy")); patcher.clearError();
+	gProcArray = reinterpret_cast<void **>(patcher.solveSymbol(K, "_processor_array")); patcher.clearError();
+	if (!fn || !gQos || !gProcArray) { gState = 2; hcLog("scheduler symbols not found"); return; }
+	for (uint32_t i = 0; i < 64; i++) {
+		if (!gProcArray[i]) continue;
+		if (fld<uint32_t>(gProcArray[i], kCpuIdOff) != i) { gState = 3; hcLog("processor_array[%u].cpu_id differs: kernel layout unknown", i); return; }
+		if (gCoreType[i] == 0x40) gPMask |= 1ULL << i;
+		else if (gCoreType[i] == 0x20) gEMask |= 1ULL << i;
+	}
+	if (!gPMask || !gEMask) { gState = 4; hcLog("CPU types: P 0x%llx E 0x%llx, need both", gPMask, gEMask); return; }
+	hcLog("CPUs: P 0x%llx E 0x%llx", gPMask, gEMask);
 	schedInstall(patcher, fn);
 	perfInstall(patcher);
 	labelInstall();
