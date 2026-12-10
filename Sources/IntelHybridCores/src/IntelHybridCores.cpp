@@ -55,6 +55,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread_call.h>
+#include <machine/machine_routines.h>
 #include <sys/sysctl.h>
 
 // ---- log: last lines kept for sysctl debug.hc_log (IOLog of injected kexts often never reaches `log show`)
@@ -448,11 +449,16 @@ static constexpr uint32_t kHwpRequest = 0x774;
 static constexpr uint64_t kPackageControl = 1ULL << 42;
 static constexpr uint64_t kMaxAndDesired = 0xFFFF00;
 static constexpr uint64_t kEnergyPreference = 0xFF000000;
-enum class HwpTrial : int { Idle, StockRequest, PerformancePreference };
+enum class HwpTrial : int { Idle, StockRequest, PerformancePreference, NativeRequests };
 static int (*gWriteMsr)(uint32_t, uint64_t) = nullptr;
 static thread_call_t gHwpTrialCall = nullptr;
 static uint64_t gHwpTrialEnd;
 static int gHwpTrialMode;
+static bool gHwpNativeReady;
+static uint64_t gHwpNativeWrites;
+extern "C" {
+__attribute__((visibility("hidden"))) mach_vm_address_t hcHwpNativeOriginal;
+}
 static uint64_t gTrialOriginal[64] {}, gTrialAdjusted[64] {};
 
 static bool readHwpMsr(uint32_t msr, uint64_t &value) {
@@ -481,22 +487,50 @@ static void hwpTrialCpu(void *context) {
 	    !readHwpMsr(0x771, capabilities) || (capabilities & 0xFF) != 56 ||
 	    !readHwpMsr(0x1AD, ratios) || (ratios & 0xFF) != 44) return;
 	uint64_t clear = kMaxAndDesired | kPackageControl;
-	if (__atomic_load_n(&gHwpTrialMode, __ATOMIC_RELAXED) == static_cast<int>(HwpTrial::PerformancePreference))
+	const int mode = __atomic_load_n(&gHwpTrialMode, __ATOMIC_RELAXED);
+	if (mode >= static_cast<int>(HwpTrial::PerformancePreference))
 		clear |= kEnergyPreference;
 	const uint64_t adjusted = (current & ~clear) | 0x383800;
 	if (gWriteMsr(kHwpRequest, adjusted) == 0) {
 		gTrialOriginal[number] = current;
 		gTrialAdjusted[number] = adjusted;
+		if (mode == static_cast<int>(HwpTrial::NativeRequests))
+			__atomic_add_fetch(&gHwpNativeWrites, 1, __ATOMIC_RELAXED);
 	}
 }
 
+extern "C" __attribute__((used, noinline, visibility("hidden"))) void hcHwpNativeApply() {
+	if (__atomic_load_n(&gHwpTrialMode, __ATOMIC_ACQUIRE) != static_cast<int>(HwpTrial::NativeRequests) ||
+	    mach_absolute_time() >= __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED)) return;
+	const boolean_t interrupts = ml_set_interrupts_enabled(false);
+	if (mach_absolute_time() < __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED)) hwpTrialCpu(nullptr);
+	ml_set_interrupts_enabled(interrupts);
+}
+
+// Preserve the original XCPM helper's register and flags behavior across the callback.
+__attribute__((naked)) static void hwpNativeHook() {
+	asm volatile(
+		"leaq -8(%rsp), %rsp\n\tcallq *_hcHwpNativeOriginal(%rip)\n\tleaq 8(%rsp), %rsp\n\t"
+		"pushfq\n\tpushq %rax\n\tpushq %rcx\n\tpushq %rdx\n\tpushq %rsi\n\tpushq %rdi\n\t"
+		"pushq %r8\n\tpushq %r9\n\tpushq %r10\n\tpushq %r11\n\t"
+		"leaq -8(%rsp), %rsp\n\tcallq _hcHwpNativeApply\n\tleaq 8(%rsp), %rsp\n\t"
+		"popq %r11\n\tpopq %r10\n\tpopq %r9\n\tpopq %r8\n\tpopq %rdi\n\tpopq %rsi\n\t"
+		"popq %rdx\n\tpopq %rcx\n\tpopq %rax\n\tpopfq\n\tretq\n\t");
+}
+
 static void hwpTrialTick(thread_call_param_t, thread_call_param_t) {
-	const bool restore = mach_absolute_time() >= gHwpTrialEnd;
-	gRendezvous(hwpTrialCpu, restore ? &gHwpTrialEnd : nullptr);
+	const uint64_t deadline = __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED);
+	const bool restore = mach_absolute_time() >= deadline;
 	if (restore) {
+		gRendezvous(hwpTrialCpu, &gHwpTrialEnd);
 		__atomic_store_n(&gHwpTrialMode, static_cast<int>(HwpTrial::Idle), __ATOMIC_RELEASE);
 		return;
 	}
+	if (__atomic_load_n(&gHwpTrialMode, __ATOMIC_RELAXED) == static_cast<int>(HwpTrial::NativeRequests)) {
+		thread_call_enter_delayed(gHwpTrialCall, deadline);
+		return;
+	}
+	gRendezvous(hwpTrialCpu, nullptr);
 	uint64_t next;
 	// Waking both P-cores too frequently can reduce the available single-core turbo ratio.
 	clock_interval_to_deadline(80, kMillisecondScale, &next);
@@ -507,17 +541,28 @@ static int hwpTrialSysctl SYSCTL_HANDLER_ARGS {
 	int value = __atomic_load_n(&gHwpTrialMode, __ATOMIC_ACQUIRE);
 	const int error = sysctl_handle_int(oidp, &value, 0, req);
 	if (error || !req->newptr) return error;
-	if (value != static_cast<int>(HwpTrial::StockRequest) &&
-	    value != static_cast<int>(HwpTrial::PerformancePreference)) return EINVAL;
+	if (value < static_cast<int>(HwpTrial::StockRequest) || value > static_cast<int>(HwpTrial::NativeRequests)) return EINVAL;
+	if (value == static_cast<int>(HwpTrial::NativeRequests) && !gHwpNativeReady) return ENOTSUP;
 	int idle = static_cast<int>(HwpTrial::Idle);
 	if (!__atomic_compare_exchange_n(&gHwpTrialMode, &idle, value, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 		return EBUSY;
-	clock_interval_to_deadline(8, kSecondScale, &gHwpTrialEnd);
+	uint64_t deadline;
+	clock_interval_to_deadline(8, kSecondScale, &deadline);
+	__atomic_store_n(&gHwpTrialEnd, deadline, __ATOMIC_RELAXED);
 	thread_call_enter(gHwpTrialCall);
 	return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, hc_hwp_trial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
-            hwpTrialSysctl, "I", "Eight-second turbo test: 1 stock energy preference, 2 performance preference");
+            hwpTrialSysctl, "I", "Eight-second turbo test: 1 default EPP, 2 performance EPP, 3 native requests");
+
+static int hwpNativeStatusSysctl SYSCTL_HANDLER_ARGS {
+	char status[96];
+	snprintf(status, sizeof(status), "route %s; corrected requests %llu", gHwpNativeReady ? "ready" : "unavailable",
+		__atomic_load_n(&gHwpNativeWrites, __ATOMIC_RELAXED));
+	return sysctl_handle_string(oidp, status, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, hc_hwp_native, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            hwpNativeStatusSysctl, "A", "Alder Lake native HWP request trial status");
 
 static int smtSysctl SYSCTL_HANDLER_ARGS {
 	int v = gSmtOn; const int e = sysctl_handle_int(oidp, &v, 0, req);
@@ -742,6 +787,30 @@ static bool hasBytes(mach_vm_address_t fn, size_t len, const uint8_t *pat, size_
 	return false;
 }
 
+static bool installNativeHwpTrial(KernelPatcher &patcher) {
+	const auto base = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_enable_pstate_ctrs");
+	patcher.clearError();
+	if (!base) return false;
+	// Darwin 25.6.0: the two calls in the counter update target the same HWP writer.
+	static const uint8_t firstCall[] {0xe8, 0xfb, 0x0a, 0x00, 0x00};
+	static const uint8_t secondCall[] {0xe8, 0xca, 0x03, 0x00, 0x00};
+	static const uint8_t prologue[] {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x89, 0xfb,
+		0x83, 0x3d, 0x29, 0xba, 0x9f, 0x00, 0x00, 0x0f, 0x85, 0xfc, 0x01, 0x00, 0x00};
+	static const uint8_t writeRequest[] {0xb9, 0x74, 0x07, 0x00, 0x00, 0x49, 0x89, 0xd0,
+		0x48, 0x89, 0xf2, 0x0f, 0x30, 0x4c, 0x89, 0xc2};
+	const auto writer = base + 0x1190;
+	if (memcmp(reinterpret_cast<const void *>(base + 0x690), firstCall, sizeof(firstCall)) ||
+	    memcmp(reinterpret_cast<const void *>(base + 0xdc1), secondCall, sizeof(secondCall)) ||
+	    memcmp(reinterpret_cast<const void *>(writer), prologue, sizeof(prologue)) ||
+	    memcmp(reinterpret_cast<const void *>(writer + 0x1b3), writeRequest, sizeof(writeRequest))) return false;
+	KernelPatcher::RouteRequest route(nullptr, hwpNativeHook, hcHwpNativeOriginal);
+	route.from = writer;
+	const bool ready = patcher.routeMultiple(KernelPatcher::KernelID, &route, 1) && hcHwpNativeOriginal &&
+		patcher.getError() == KernelPatcher::Error::NoError;
+	patcher.clearError();
+	return ready;
+}
+
 // ---- Activity Monitor labels (10 s after start: the ACPI processor nubs do not exist yet when the patcher loads)
 static void dtLabel(thread_call_param_t, thread_call_param_t) {
 	auto cpus = IORegistryEntry::fromPath("/cpus", gIODTPlane);
@@ -962,8 +1031,14 @@ static void hcInstall(KernelPatcher &patcher) {
 			gWriteMsr = reinterpret_cast<int (*)(uint32_t, uint64_t)>(patcher.solveSymbol(K, "_wrmsr_carefully"));
 			patcher.clearError();
 			if (gWriteMsr && (gHwpTrialCall = thread_call_allocate_with_options(
-					hwpTrialTick, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE)))
+					hwpTrialTick, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE))) {
+				if (checkKernelArgument("-hchwpnative")) {
+					gHwpNativeReady = installNativeHwpTrial(patcher);
+					sysctl_register_oid(&sysctl__debug_hc_hwp_native);
+					hcLog("HWP trial: native writer %s", gHwpNativeReady ? "routed" : "signature or route failed");
+				}
 				sysctl_register_oid(&sysctl__debug_hc_hwp_trial);
+			}
 		}
 	}
 	schedInstall(patcher, fn);
