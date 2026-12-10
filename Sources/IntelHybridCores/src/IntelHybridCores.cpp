@@ -456,6 +456,7 @@ static uint64_t gHwpTrialEnd;
 static int gHwpTrialMode;
 static bool gHwpNativeReady;
 static uint64_t gHwpNativeWrites;
+static const volatile int *gXcpmAssertions;
 extern "C" {
 __attribute__((visibility("hidden"))) mach_vm_address_t hcHwpNativeOriginal;
 }
@@ -501,7 +502,7 @@ static void hwpTrialCpu(void *context) {
 
 extern "C" __attribute__((used, noinline, visibility("hidden"))) void hcHwpNativeApply() {
 	if (__atomic_load_n(&gHwpTrialMode, __ATOMIC_ACQUIRE) != static_cast<int>(HwpTrial::NativeRequests) ||
-	    mach_absolute_time() >= __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED)) return;
+	    *gXcpmAssertions || mach_absolute_time() >= __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED)) return;
 	const boolean_t interrupts = ml_set_interrupts_enabled(false);
 	if (mach_absolute_time() < __atomic_load_n(&gHwpTrialEnd, __ATOMIC_RELAXED)) hwpTrialCpu(nullptr);
 	ml_set_interrupts_enabled(interrupts);
@@ -790,23 +791,47 @@ static bool hasBytes(mach_vm_address_t fn, size_t len, const uint8_t *pat, size_
 static bool installNativeHwpTrial(KernelPatcher &patcher) {
 	const auto base = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_enable_pstate_ctrs");
 	patcher.clearError();
-	if (!base) return false;
+	const auto assertions = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_assert_enable");
+	patcher.clearError();
+	if (!base || !assertions) {
+		hcLog("HWP native: required XCPM symbols unavailable");
+		return false;
+	}
 	// Darwin 25.6.0: the two calls in the counter update target the same HWP writer.
 	static const uint8_t firstCall[] {0xe8, 0xfb, 0x0a, 0x00, 0x00};
 	static const uint8_t secondCall[] {0xe8, 0xca, 0x03, 0x00, 0x00};
-	static const uint8_t prologue[] {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x89, 0xfb,
-		0x83, 0x3d, 0x29, 0xba, 0x9f, 0x00, 0x00, 0x0f, 0x85, 0xfc, 0x01, 0x00, 0x00};
+	static const uint8_t prologue[] {0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x89, 0xfb, 0x83, 0x3d};
+	static const uint8_t assertionBranch[] {0x00, 0x0f, 0x85, 0xfc, 0x01, 0x00, 0x00};
 	static const uint8_t writeRequest[] {0xb9, 0x74, 0x07, 0x00, 0x00, 0x49, 0x89, 0xd0,
 		0x48, 0x89, 0xf2, 0x0f, 0x30, 0x4c, 0x89, 0xc2};
 	const auto writer = base + 0x1190;
 	if (memcmp(reinterpret_cast<const void *>(base + 0x690), firstCall, sizeof(firstCall)) ||
 	    memcmp(reinterpret_cast<const void *>(base + 0xdc1), secondCall, sizeof(secondCall)) ||
 	    memcmp(reinterpret_cast<const void *>(writer), prologue, sizeof(prologue)) ||
-	    memcmp(reinterpret_cast<const void *>(writer + 0x1b3), writeRequest, sizeof(writeRequest))) return false;
+	    memcmp(reinterpret_cast<const void *>(writer + 14), assertionBranch, sizeof(assertionBranch)) ||
+	    memcmp(reinterpret_cast<const void *>(writer + 0x1b3), writeRequest, sizeof(writeRequest))) {
+		hcLog("HWP native: unexpected XCPM instructions");
+		return false;
+	}
+	int32_t assertionsOffset;
+	memcpy(&assertionsOffset, reinterpret_cast<const void *>(writer + sizeof(prologue)), sizeof(assertionsOffset));
+	if (writer + 15 + assertionsOffset != assertions) {
+		hcLog("HWP native: unexpected XCPM assertion target");
+		return false;
+	}
+	// Lilu's trampoline copies instructions as-is. A short jump copies only the
+	// position-independent start of the helper, before the RIP-relative compare.
+	const int64_t jump = static_cast<int64_t>(reinterpret_cast<mach_vm_address_t>(hwpNativeHook) - (writer + 5));
+	if (jump != static_cast<int32_t>(jump)) {
+		hcLog("HWP native: short jump out of range");
+		return false;
+	}
+	gXcpmAssertions = reinterpret_cast<const volatile int *>(assertions);
 	KernelPatcher::RouteRequest route(nullptr, hwpNativeHook, hcHwpNativeOriginal);
 	route.from = writer;
 	const bool ready = patcher.routeMultiple(KernelPatcher::KernelID, &route, 1) && hcHwpNativeOriginal &&
 		patcher.getError() == KernelPatcher::Error::NoError;
+	if (!ready) hcLog("HWP native: Lilu route error %d", static_cast<int>(patcher.getError()));
 	patcher.clearError();
 	return ready;
 }
