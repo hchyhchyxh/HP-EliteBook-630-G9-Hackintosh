@@ -40,7 +40,12 @@ int main() {
     uint8_t cta[128] {0x02,0x03,0x0b,0x00,0x66,0xd8,0x5d,0xc4,0x01,120,0x80};
     checksum(cta);
     assert(sinkLimit(cta)==600000000);
-    assert(timingLimit(300000000,sinkLimit(cta),600000000)==500000000);
+    assert(timingLimit(300000000,sinkLimit(cta),600000000)==594000000);
+    // The monitor advertises 1440p120 at 497.76 MHz and 1440p144 at 580.08 MHz.
+    assert(timingLimit(300000000,sinkLimit(cta),600000000)>=580080000);
+    // Keep both physical clock limits authoritative, including above 500 MHz.
+    assert(timingLimit(300000000,600000000,540000000)==540000000);
+    assert(timingLimit(300000000,550000000,600000000)==550000000);
     assert(timingLimit(300000000,600000000,450000000)==450000000);
     assert(timingLimit(300000000,600000000,340000000)==300000000);
     assert(timingLimit(165000000,600000000,600000000)==165000000);

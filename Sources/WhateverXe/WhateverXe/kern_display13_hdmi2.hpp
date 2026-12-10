@@ -6,7 +6,7 @@
 namespace Display13HDMI2 {
 constexpr uint64_t NativeLimit = 300000000;
 constexpr uint64_t ScramblingThreshold = 340000000;
-constexpr uint64_t TrialLimit = 500000000;
+constexpr uint64_t TrialLimit = 594000000;
 constexpr uint32_t SourceControl = (1U << 4) | 1U;
 constexpr uint8_t SinkVersion = 0x01;
 constexpr uint8_t SinkConfig = 0x20;
