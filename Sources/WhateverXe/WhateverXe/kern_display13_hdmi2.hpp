@@ -12,6 +12,14 @@ constexpr uint8_t SinkVersion = 0x01;
 constexpr uint8_t SinkConfig = 0x20;
 constexpr uint8_t SinkHighRate = 3;
 
+// A simple indexed read of either supported SCDC register needs the same
+// hardware-ready polling as the donor's indexed EDID read.
+inline bool pollIndexedRead(uint32_t sendType,uint32_t replyType,uint32_t replyAddress,
+                            uint32_t commFlags,uint8_t subAddress,uint32_t replyBytes) {
+    return !sendType && replyType==1 && replyAddress==0xa8 && commFlags==2 &&
+        replyBytes==1 && (subAddress==SinkVersion || subAddress==SinkConfig);
+}
+
 // CTA HDMI Forum VSDB: version, max TMDS character rate in 5 MHz
 // units, then SCDC presence. Reject incomplete or corrupt blocks.
 inline uint64_t sinkLimit(const uint8_t (&cta)[128]) {

@@ -4789,7 +4789,7 @@ namespace {
 struct Display13GMBusScope {
     volatile uintptr_t thread {};
     uint32_t reads {},writes {},first {},last {},combined {},error {},samples {},polls {},pollReads {},pollUs {};
-    bool edid {};
+    bool pollIndexedRead {};
     uint64_t history[96][4] {};
 };
 static Display13GMBusScope adlnGMBusScopes[8];
@@ -8429,10 +8429,18 @@ uint32_t XE::wrapDisplay13GMBus(IOService *controller,uint32_t bus,uint32_t spee
         o.reads=o.writes=o.first=o.last=o.combined=o.error=o.samples=o.polls=o.pollReads=o.pollUs=0;
         // Both S1 HDMI ports use this donor wait boundary. Qualify the actual
         // board-selected DDC pin; an A-only boot must not inherit the B-only gate.
-        o.edid=controller==callbackXE->adlnTopologyController &&
-            callbackXE->adlnOutputWiring.usesDDC(bus) && speed==0 && req &&
-            *reinterpret_cast<uint32_t *>(req)==0 && *reinterpret_cast<uint32_t *>(req+4)==1 &&
-            *reinterpret_cast<uint32_t *>(req+0x0C)==0xA0 && *reinterpret_cast<uint32_t *>(req+0x38)==128;
+        o.pollIndexedRead=false;
+        auto self=callbackXE;
+        if (controller==self->adlnTopologyController && self->adlnOutputWiring.usesDDC(bus) && !speed && req) {
+            const auto &i2c=*static_cast<const IOI2CRequest *>(request);
+            const bool edid=!i2c.sendTransactionType && i2c.replyTransactionType==1 &&
+                i2c.replyAddress==0xa0 && i2c.replyBytes==128;
+            const bool scdc=self->orgDisplay13HDMI2Range && (self->adlnOutputWiring.hdmi&2) &&
+                bus==self->adlnOutputWiring.ddc[1] &&
+                Display13HDMI2::pollIndexedRead(i2c.sendTransactionType,i2c.replyTransactionType,i2c.replyAddress,
+                                               i2c.commFlags,i2c.replySubAddress,i2c.replyBytes);
+            o.pollIndexedRead=edid || scdc;
+        }
         scope=&o;break;
     }
     const auto result=FunctionCast(wrapDisplay13GMBus,callbackXE->orgDisplay13GMBus)(controller,bus,speed,request);
@@ -8458,7 +8466,7 @@ uint32_t XE::wrapDisplay13GMBusRead(void *access,uint64_t reg) {
     adlnObserveGMBus(false,reg,value,caller,start);
     if(reg==0xC5108 && caller>=start && caller-start==0x7E8 && access==display13FBPower.access) {
         const auto thread=reinterpret_cast<uintptr_t>(current_thread());
-        for(auto &o:adlnGMBusScopes)if(__sync_fetch_and_add(&o.thread,0)==thread && o.edid) {
+        for(auto &o:adlnGMBusScopes)if(__sync_fetch_and_add(&o.thread,0)==thread && o.pollIndexedRead) {
             struct IO {
                 void *access;uint32_t (*read)(void *,uint64_t);uintptr_t caller,start;
                 void delayUs(unsigned us) {IODelay(us);}

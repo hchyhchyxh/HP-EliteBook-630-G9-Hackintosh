@@ -18,6 +18,9 @@ write failure, read failure and mismatched readback. Linux i915 v6.12
 `intel_hdmi.c` and `intel_ddi.c` provide the
 clock and scrambling reference. The fixture models DDC and cannot establish
 link training, PLL lock, the display's picture, or physical hotplug behavior.
+It also checks the request fields that admit one-byte SCDC reads at the
+donor's existing hardware-ready polling site. `tgl_gmbus` checks delayed
+readiness, NAK, and its finite polling deadline independently.
 
 Run `python3 tests/xe_data_access.py <expanded-graphics-pkg>` against a
 standard Graphics package expanded with `pkgutil --expand-full`. This follows

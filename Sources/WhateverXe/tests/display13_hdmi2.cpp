@@ -29,6 +29,14 @@ struct Bus {
 };
 
 int main() {
+    assert(pollIndexedRead(0,1,0xa8,2,1,1));
+    assert(pollIndexedRead(0,1,0xa8,2,0x20,1));
+    assert(!pollIndexedRead(1,1,0xa8,2,1,1));
+    assert(!pollIndexedRead(0,0,0xa8,2,1,1));
+    assert(!pollIndexedRead(0,1,0xa0,2,1,1));
+    assert(!pollIndexedRead(0,1,0xa8,0,1,1));
+    assert(!pollIndexedRead(0,1,0xa8,2,0x31,1));
+    assert(!pollIndexedRead(0,1,0xa8,2,1,128));
     uint8_t cta[128] {0x02,0x03,0x0b,0x00,0x66,0xd8,0x5d,0xc4,0x01,120,0x80};
     checksum(cta);
     assert(sinkLimit(cta)==600000000);
